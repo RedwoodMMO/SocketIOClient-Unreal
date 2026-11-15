@@ -30,6 +30,19 @@
 #include <mutex>
 #include <cmath>
 
+#if SIO_TLS
+#include "Modules/ModuleManager.h"
+#include "SslModule.h"
+#include "Interfaces/ISslCertificateManager.h"
+
+THIRD_PARTY_INCLUDES_START
+#define UI UI_ST
+#include <asio/ssl/rfc2818_verification.hpp>
+#include <openssl/x509.h>
+#undef UI
+THIRD_PARTY_INCLUDES_END
+#endif
+
 // Comment this out to disable handshake logging to stdout
 #define SIO_LIB_DEBUG 0
 
@@ -116,30 +129,38 @@ namespace sio
         m_con_state = con_opening;
         m_reconn_made = 0;
 
+#if SIO_TLS && WITH_SSL
+        //The handshake runs on the network thread, look the module up here
+        if (!m_certificate_manager)
+        {
+            if (FSslModule* SslModule = FModuleManager::GetModulePtr<FSslModule>(TEXT("SSL")))
+            {
+                m_certificate_manager = &SslModule->GetCertificateManager();
+            }
+        }
+#endif
+
         if (!uri.empty())
         {
             m_base_url = uri;
         }
 
-        string query_str;
-        for (map<string, string>::const_iterator it = query.begin(); it != query.end(); ++it) {
-            query_str.append("&");
-            query_str.append(it->first);
-            query_str.append("=");
-            string query_str_value = encode_query_string(it->second);
-            query_str.append(query_str_value);
-        }
-        m_query_string = std::move(query_str);
+        set_query(query);
 
         m_http_headers = headers;
 		m_auth = auth;
+        for (std::map<const std::string, socket::ptr>::iterator it = m_sockets.begin(); it != m_sockets.end(); ++it)
+        {
+            it->second.get()->set_auth(m_auth);
+            it->second->connect();  //explicit connect clears a previous rejection, sent once the transport opens
+        }
 
         if (path != ""){
             m_path = path;
         }
 
         this->reset_states();
-        m_client.get_io_service().dispatch(std::bind(&client_impl<client_type>::connect_impl, this, m_base_url, m_query_string));
+        m_client.get_io_service().dispatch(std::bind(&client_impl<client_type>::connect_impl, this, m_base_url));
         m_network_thread.reset(new thread(std::bind(&client_impl<client_type>::run_loop, this)));//uri lifecycle?
 
     }
@@ -166,6 +187,7 @@ namespace sio
         auto it = m_sockets.find(aux);
         if (it != m_sockets.end())
         {
+            it->second->set_auth(m_auth);
             return it->second;
         }
         else
@@ -264,10 +286,16 @@ namespace sio
     }
 
     template<typename client_type>
-    void client_impl<client_type>::connect_impl(const string& uri, const string& queryString)
+    void client_impl<client_type>::connect_impl(const string& uri)
     {
         do {
             websocketpp::uri uo(uri);
+            if (!uo.get_valid())
+            {
+                // is_tls() throws on an unknown scheme, and nothing catches on this thread
+                m_client.get_alog().write(websocketpp::log::alevel::app, "Invalid uri: " + uri);
+                break;
+            }
             ostringstream ss;
 
             if (is_tls(uri))
@@ -304,7 +332,15 @@ namespace sio
             if (m_sid.size() > 0) {
                 ss << "&sid=" << m_sid;
             }
-            ss << "&t=" << time(NULL) << queryString;
+            // Read right before each attempt dials, so a query replaced after connect() reaches reconnections too
+            ss << "&t=" << time(NULL) << get_query_string();
+
+#if SIO_TLS
+            //get_connection already runs on_tls_init, which needs the host
+            m_tls_host = host;
+            m_tls_verify_error.clear();
+#endif
+
             lib::error_code ec;
             typename client_type::connection_ptr con = m_client.get_connection(ss.str(), ec);
             if (ec) {
@@ -320,6 +356,7 @@ namespace sio
             m_client.connect(con);
             return;
         }         while (0);
+        m_con_state = con_closed;   // left at con_opening, every later connect() would be ignored
         if (m_fail_listener)
         {
             m_fail_listener();
@@ -409,8 +446,41 @@ namespace sio
             this->reset_states();
             LOG("Reconnecting..." << endl);
             if (m_reconnecting_listener) m_reconnecting_listener();
-            m_client.get_io_service().dispatch(std::bind(&client_impl<client_type>::connect_impl, this, m_base_url, m_query_string));
+            m_client.get_io_service().dispatch(std::bind(&client_impl<client_type>::connect_impl, this, m_base_url));
         }
+    }
+
+    template<typename client_type>
+    void client_impl<client_type>::set_query(const map<string, string>& query)
+    {
+        string query_str = build_query_string(query);
+        lock_guard<mutex> guard(m_query_mutex);
+        m_query_string = std::move(query_str);
+    }
+
+    template<typename client_type>
+    string client_impl<client_type>::get_query_string()
+    {
+        if (m_query_provider)
+        {
+            return build_query_string(m_query_provider());
+        }
+        lock_guard<mutex> guard(m_query_mutex);
+        return m_query_string;
+    }
+
+    template<typename client_type>
+    string client_impl<client_type>::build_query_string(const map<string, string>& query)
+    {
+        string query_str;
+        for (map<string, string>::const_iterator it = query.begin(); it != query.end(); ++it) {
+            query_str.append("&");
+            query_str.append(it->first);
+            query_str.append("=");
+            string query_str_value = encode_query_string(it->second);
+            query_str.append(query_str_value);
+        }
+        return query_str;
     }
 
     template<typename client_type>
@@ -458,6 +528,13 @@ namespace sio
             return;
         }
 
+#if SIO_TLS
+        if (!m_tls_verify_error.empty() && m_tls_error_listener)
+        {
+            m_tls_error_listener(m_tls_verify_error);
+        }
+#endif
+
         m_con.reset();
         m_con_state = con_closed;
         this->sockets_invoke_void(socket_on_disconnect());
@@ -483,6 +560,7 @@ namespace sio
     {
         if (m_con_state == con_closing) {
             LOG("Connection opened while closing." << endl);
+            m_con = con;    // close_impl() only closes m_con, without this the connection stays open
             this->close();
             return;
         }
@@ -606,7 +684,16 @@ namespace sio
         packet p(packet::frame_pong);
         m_packet_mgr.encode(p, [&](bool /*isBin*/, shared_ptr<const string> payload)
             {
-                this->m_client.send(this->m_con, *payload, frame::opcode::text);
+                // Mirror send_impl()/ping(): only send when the connection is OPEN and use
+                // the non-throwing error_code overload. The throwing overload aborts the whole
+                // process if a server PING lands on a connection that is mid-teardown
+                // (websocketpp throws invalid_state/bad_connection, which is unhandled on the
+                // asio network thread). A dropped PONG on a closing connection is harmless.
+                if (m_con_state == con_opened)
+                {
+                    lib::error_code ec;
+                    this->m_client.send(this->m_con, *payload, frame::opcode::text, ec);
+                }
             });
 
         if (m_ping_timeout_timer)
@@ -677,23 +764,86 @@ namespace sio
 
 #if SIO_TLS
     typedef websocketpp::lib::shared_ptr<asio_sockio::ssl::context> context_ptr;
-    static context_ptr on_tls_init(int verify_mode, connection_hdl conn)
+
+    /** The chain against the trusted roots, then the server's own certificate against the host and the engine's pinning */
+    struct certificate_verifier
     {
-        context_ptr ctx = context_ptr(new  asio_sockio::ssl::context(asio_sockio::ssl::context::tlsv12));
+        asio_sockio::ssl::rfc2818_verification host_check;
+        std::string host;
+        const ISslCertificateManager* certificate_manager;
+        std::string* out_error;
+
+        bool operator()(bool preverified, asio_sockio::ssl::verify_context& ctx)
+        {
+            X509_STORE_CTX* store = ctx.native_handle();
+            if (!preverified)
+            {
+                if (out_error->empty())
+                {
+                    *out_error = X509_verify_cert_error_string(X509_STORE_CTX_get_error(store));
+                }
+                return false;
+            }
+
+            //The rest only applies to the server's own certificate
+            if (X509_STORE_CTX_get_error_depth(store) > 0)
+            {
+                return true;
+            }
+
+            if (!host_check(preverified, ctx))
+            {
+                *out_error = "certificate does not match host " + host;
+                return false;
+            }
+
+#if WITH_SSL
+            if (certificate_manager && !certificate_manager->VerifySslCertificates(store, FString(UTF8_TO_TCHAR(host.c_str()))))
+            {
+                *out_error = "certificate rejected by the engine's certificate pinning";
+                return false;
+            }
+#endif
+            return true;
+        }
+    };
+
+    template<typename client_type>
+    context_ptr client_impl<client_type>::on_tls_init(connection_hdl)
+    {
+        context_ptr ctx = context_ptr(new asio_sockio::ssl::context(asio_sockio::ssl::context::sslv23_client));
         asio_sockio::error_code ec;
+
+        //TLS 1.2 and up
         ctx->set_options(asio_sockio::ssl::context::default_workarounds |
             asio_sockio::ssl::context::no_sslv2 |
-            asio_sockio::ssl::context::single_dh_use, ec);
+            asio_sockio::ssl::context::no_sslv3 |
+            asio_sockio::ssl::context::no_tlsv1 |
+            asio_sockio::ssl::context::no_tlsv1_1, ec);
         if (ec)
         {
-            cerr << "Init tls failed,reason:" << ec.message() << endl;
+            UE_LOG(LogTemp, Warning, TEXT("SocketIO TLS init failed: %s"), UTF8_TO_TCHAR(ec.message().c_str()));
         }
 
-        if (verify_mode >= 0)
+        if (verify_mode != asio_sockio::ssl::verify_peer)
         {
-            ctx->set_verify_mode(verify_mode);
+            ctx->set_verify_mode(asio_sockio::ssl::verify_none, ec);
+            return ctx;
         }
 
+#if WITH_SSL
+        if (m_certificate_manager)
+        {
+            m_certificate_manager->AddCertificatesToSslContext(ctx->native_handle());
+        }
+        else
+#endif
+        {
+            UE_LOG(LogTemp, Warning, TEXT("SocketIO: SSL module isn't loaded, no trusted certificates to verify the server with"));
+        }
+
+        ctx->set_verify_mode(asio_sockio::ssl::verify_peer, ec);
+        ctx->set_verify_callback(certificate_verifier{ asio_sockio::ssl::rfc2818_verification(m_tls_host), m_tls_host, m_certificate_manager, &m_tls_verify_error }, ec);
         return ctx;
     }
 
@@ -706,7 +856,8 @@ namespace sio
     template<>
     void client_impl<client_type_tls>::template_init()
     {
-        m_client.set_tls_init_handler(std::bind(&on_tls_init, verify_mode, std::placeholders::_1));
+        //on_tls_init reads verify_mode when each connection is created
+        m_client.set_tls_init_handler(std::bind(&client_impl<client_type_tls>::on_tls_init, this, std::placeholders::_1));
     }
 #endif
 

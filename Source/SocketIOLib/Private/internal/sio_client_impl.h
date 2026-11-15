@@ -76,6 +76,8 @@
 #include "Windows/HideWindowsPlatformAtomics.h"
 #endif
 
+class ISslCertificateManager;
+
     namespace sio
     {
         using namespace websocketpp;
@@ -109,6 +111,10 @@
             virtual void set_close_listener(client::close_listener const&) {};
             virtual void set_socket_open_listener(client::socket_listener const&) {};
             virtual void set_socket_close_listener(client::socket_listener const&) {};
+            virtual void set_auth_provider(client::auth_provider const&) {};
+            virtual void set_query(const map<string, string>& query) {};
+            virtual void set_query_provider(client::query_provider const&) {};
+            virtual void set_tls_error_listener(client::tls_error_listener const&) {};
 
             // used by sio::client
             virtual void clear_con_listeners() {};
@@ -127,9 +133,14 @@
             // used by sio::socket
             virtual void send(packet& p) {};
             virtual void remove_socket(std::string const& nsp) {};
+            // Unlike socket(), never creates the socket — returns null if the
+            // namespace is not (or no longer) registered.
+            virtual sio::socket::ptr find_socket(std::string const& nsp) { return sio::socket::ptr(); }
             virtual asio_sockio::io_service& get_io_service() = 0;
             virtual void on_socket_closed(std::string const& nsp) {};
             virtual void on_socket_opened(std::string const& nsp) {};
+            // The auth to send in a namespace connect packet: the auth provider's, if one is set.
+            virtual message::ptr resolve_auth(message::ptr const& auth) { return auth; }
 
             virtual void set_logs_default() {};
             virtual void set_logs_quiet() {};
@@ -210,10 +221,19 @@
             SYNTHESIS_SETTER(client::socket_listener, socket_open_listener)
 
             SYNTHESIS_SETTER(client::socket_listener, socket_close_listener)
+
+            SYNTHESIS_SETTER(client::auth_provider, auth_provider)
+
+            SYNTHESIS_SETTER(client::query_provider, query_provider)
+
+            SYNTHESIS_SETTER(client::tls_error_listener, tls_error_listener)
 #undef SYNTHESIS_SETTER
 
 #if SIO_TLS
         void set_verify_mode(int mode) override;
+
+        // Called by websocketpp while each connection is created
+        std::shared_ptr<asio_sockio::ssl::context> on_tls_init(connection_hdl con);
 #endif
 
     public:
@@ -221,16 +241,26 @@
 
         void remove_socket(std::string const& nsp);
 
+        sio::socket::ptr find_socket(std::string const& nsp) override { return get_socket_locked(nsp); }
+
         asio_sockio::io_service& get_io_service();
 
         void on_socket_closed(std::string const& nsp);
 
         void on_socket_opened(std::string const& nsp);
 
+        message::ptr resolve_auth(message::ptr const& auth) override { return m_auth_provider ? m_auth_provider() : auth; }
+
+        // Query used by the next connect and automatic reconnects, unless a query provider is set
+        void set_query(const std::map<std::string, std::string>& query) override;
+
     private:
+        // The query provider's query if one is set, otherwise the one from set_query/connect
+        std::string get_query_string();
+
         void run_loop();
 
-        void connect_impl(const std::string& uri, const std::string& query);
+        void connect_impl(const std::string& uri);
 
         void close_impl(close::status::value const& code, std::string const& reason);
 
@@ -272,6 +302,9 @@
         // Percent encode query string
         std::string encode_query_string(const std::string& query);
 
+        // Builds the "&key=value" suffix appended to the handshake URL
+        std::string build_query_string(const std::map<std::string, std::string>& query);
+
         // Connection pointer for client functions.
         connection_hdl m_con;
         client_type m_client;
@@ -280,6 +313,7 @@
         std::string m_sid;
         std::string m_base_url;
         std::string m_query_string;
+        std::mutex m_query_mutex;
         std::map<std::string, std::string> m_http_headers;
 		message::ptr m_auth;
 
@@ -305,6 +339,12 @@
         client::socket_listener m_socket_open_listener;
         client::socket_listener m_socket_close_listener;
 
+        client::auth_provider m_auth_provider;
+
+        client::query_provider m_query_provider;
+
+        client::tls_error_listener m_tls_error_listener;
+
         std::map<const std::string, socket::ptr> m_sockets;
 
         std::mutex m_socket_mutex;
@@ -322,6 +362,15 @@
 
 #if SIO_TLS
         int verify_mode = -1;
+
+        // Host of the current attempt, for the certificate check (network thread)
+        std::string m_tls_host;
+
+        // Why the current attempt failed the certificate check, empty if it didn't (network thread)
+        std::string m_tls_verify_error;
+
+        // Engine CA bundle and pinning, looked up by connect() on the caller's thread
+        const ISslCertificateManager* m_certificate_manager = nullptr;
 #endif
 
         friend class sio::client;

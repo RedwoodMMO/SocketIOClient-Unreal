@@ -68,10 +68,10 @@ FString USIOJsonObject::EncodeJsonToSingleString() const
 	FString OutputString = EncodeJson();
 
 	// Remove line terminators
-	(void)OutputString.Replace(LINE_TERMINATOR, TEXT(""));
-	
+	OutputString = OutputString.Replace(LINE_TERMINATOR, TEXT(""));
+
 	// Remove tabs
-	(void)OutputString.Replace(LINE_TERMINATOR, TEXT("\t"));
+	OutputString = OutputString.Replace(TEXT("\t"), TEXT(""));
 
 	return OutputString;
 }
@@ -105,8 +105,7 @@ TArray<FString> USIOJsonObject::GetFieldNames()
 		return Result;
 	}
 	
-	// Deref of the key yields const TCHAR* whether the key is stored as FString
-	// or UE::FSharedString (5.8 FStringView keys), so this works in both modes.
+	//UE 5.8: FJsonObject keys are UE::FSharedString; copy them into FString results.
 	Result.Reserve(JsonObj->Values.Num());
 	for (const auto& Pair : JsonObj->Values)
 	{
@@ -316,6 +315,10 @@ void USIOJsonObject::SetArrayField(const FString& FieldName, const TArray<USIOJs
 			ValArray.Add(MakeShareable(new FJsonValueObject(JsonVal->AsObject())));
 			break;
 
+		case ESIOJson::Binary:
+			ValArray.Add(MakeShareable(new FJsonValueBinary(FJsonValueBinary::AsBinary(JsonVal))));
+			break;
+
 		default:
 			break;
 		}
@@ -386,10 +389,16 @@ void USIOJsonObject::SetObjectField(const FString& FieldName, USIOJsonObject* Js
 
 void USIOJsonObject::GetBinaryField(const FString& FieldName, TArray<uint8>& OutBinary) const
 {
-	
+	if (!JsonObj.IsValid())
+	{
+		return;
+	}
+
+	//Binary values are String typed, bail early on anything else
 	if (!JsonObj->HasTypedField<EJson::String>(FieldName))
 	{
 		UE_LOG(LogSIOJ, Warning, TEXT("No field with name %s of type String"), *FieldName);
+		return;
 	}
 	TSharedPtr<FJsonValue> JsonValue = JsonObj->TryGetField(FieldName);
 

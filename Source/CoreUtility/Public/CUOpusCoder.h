@@ -2,8 +2,10 @@
 
 #pragma once
 
+#include "CoreMinimal.h"
+
 #ifndef WITH_OPUS
-#define WITH_OPUS (PLATFORM_WINDOWS || PLATFORM_UNIX || PLATFORM_ANDROID)
+	#define WITH_OPUS (PLATFORM_WINDOWS || PLATFORM_UNIX || PLATFORM_ANDROID)
 #endif
 
 #if WITH_OPUS
@@ -32,6 +34,8 @@ public:
 	/** Set Encoder and Decoder Samples per sec */
 	void SetSampleRate(int32 InSampleRate);
 	void SetChannels(int32 Channels);
+
+	/** Bits per second, defaults to OPUS_AUTO which lets libopus pick based on rate, channels and frame size */
 	void SetBitrate(int32 Bitrate);
 	void SetFrameSizeMs(int32 FrameSizeInMs);
 

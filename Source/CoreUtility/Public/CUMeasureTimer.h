@@ -4,8 +4,10 @@
 #pragma once
 #include "CoreMinimal.h"
 
-//Toggle to enable/disable timing code logs
+//Toggle to enable/disable timing code logs, overridable via build defines
+#ifndef ENABLE_CUPRECISE_TIMER
 #define ENABLE_CUPRECISE_TIMER 1
+#endif
 
 /** 
 *	C++ Utility Timer class. Multiple categories can be used simultaneously.

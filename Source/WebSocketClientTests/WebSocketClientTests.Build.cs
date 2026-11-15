@@ -1,0 +1,56 @@
+// Copyright 2026-current Getnamo. All Rights Reserved
+
+using System.IO;
+using UnrealBuildTool;
+
+public class WebSocketClientTests : ModuleRules
+{
+	private string ThirdPartyPath
+	{
+		get { return Path.GetFullPath(Path.Combine(ModuleDirectory, "../ThirdParty/")); }
+	}
+
+	public WebSocketClientTests(ReadOnlyTargetRules Target) : base(Target)
+	{
+		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+
+		//The in-process test server uses websocketpp/asio like WebSocketLib
+		bUseRTTI = true;
+		bEnableExceptions = true;
+
+		PrivateIncludePaths.AddRange(
+			new string[] {
+				Path.Combine(ThirdPartyPath, "websocketpp"),
+				Path.Combine(ThirdPartyPath, "asio/asio/include"),
+			}
+		);
+
+		PrivateDependencyModuleNames.AddRange(
+			new string[]
+			{
+				"Core",
+				"CoreUObject",
+				"Engine",
+				"Json",
+				"OpenSSL",
+				"SIOJson",
+				"WebSocketLib",
+				"WebSocketClient",
+			}
+		);
+
+		if (
+			(Target.Version.MajorVersion == 5 && Target.Version.MinorVersion >= 3) ||
+			Target.Version.MajorVersion > 5
+		)
+		{
+			PrivateDefinitions.Add("ASIO_HAS_STD_INVOKE_RESULT=1");
+		}
+
+		//The tests use automation APIs (EAutomationTestFlags_ApplicationContextMask,
+		//FTestWorldWrapper) that UE 5.4 lacks; only verified on 5.8+, so skip them below that.
+		bool bTestsSupported = Target.Version.MajorVersion > 5 ||
+			(Target.Version.MajorVersion == 5 && Target.Version.MinorVersion >= 8);
+		PrivateDefinitions.Add("WEBSOCKET_CLIENT_TESTS_SUPPORTED=" + (bTestsSupported ? "1" : "0"));
+	}
+}
