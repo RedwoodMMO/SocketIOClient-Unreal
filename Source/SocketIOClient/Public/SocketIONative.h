@@ -10,6 +10,7 @@
 #include "SIOMessageConvert.h"
 #include "CoreMinimal.h"
 #include "HAL/CriticalSection.h"
+#include <atomic>
 #include "SocketIONative.generated.h"
 
 UENUM(BlueprintType)
@@ -73,6 +74,9 @@ public:
 
 	/** Whether this instance has a currently live connection to the server. */
 	bool bIsConnected;
+
+	/** Goes up with every connection, before bIsConnected is set. Tells a reconnect that happened between two looks at bIsConnected. */
+	std::atomic<uint32> ConnectionNumber{0};
 
 	/** When connected this session id will be valid and contain a unique Id. */
 	FString SessionId;

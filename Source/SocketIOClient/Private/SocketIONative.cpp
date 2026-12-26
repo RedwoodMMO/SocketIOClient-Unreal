@@ -688,6 +688,7 @@ void FSocketIONative::SetupInternalCallbacks()
 		}
 		if (!Self->bIsConnected)
 		{
+			++Self->ConnectionNumber;
 			Self->bIsConnected = true;
 			Self->SessionId = USIOMessageConvert::FStringFromStd(Self->PrivateClient->get_sessionid());
 			Self->SocketId = USIOMessageConvert::FStringFromStd(Self->PrivateClient->socket(nsp)->get_socket_id());
