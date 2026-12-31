@@ -190,6 +190,8 @@ namespace sio
         
         void send_packet(packet& p);
         
+        void drop_acks();
+        
         static event_listener s_null_event_listener;
         
         static unsigned int s_global_event_id;
@@ -369,6 +371,7 @@ namespace sio
 				m_packet_queue.pop();
 			}
 		}
+        drop_acks();
         client->on_socket_closed(m_nsp);
         client->remove_socket(m_nsp);
     }
@@ -384,11 +387,26 @@ namespace sio
         if(m_connected)
         {
             m_connected = false;
-			std::lock_guard<std::mutex> guard(m_packet_mutex);
-            while (!m_packet_queue.empty()) {
-                m_packet_queue.pop();
-            }
+			{
+				std::lock_guard<std::mutex> guard(m_packet_mutex);
+				while (!m_packet_queue.empty()) {
+					m_packet_queue.pop();
+				}
+			}
+            drop_acks();
         }
+    }
+    
+    //No ack can come for a session that ended, so each callback would stay until the socket object goes.
+    //A packet that is queued while not connected goes out in the next session and keeps its callback.
+    void socket::impl::drop_acks()
+    {
+        std::map<unsigned int, std::function<void (message::list const&)> > dropped;
+        {
+            std::lock_guard<std::mutex> guard(m_event_mutex);
+            dropped.swap(m_acks);
+        }
+        //The callbacks are destroyed here, outside of the lock: what they own can call this socket.
     }
     
     void socket::impl::on_message_packet(packet const& p)

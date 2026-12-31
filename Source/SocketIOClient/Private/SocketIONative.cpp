@@ -262,25 +262,35 @@ void FSocketIONative::EmitRaw(const FString& EventName, const sio::message::list
 	//Only have non-null raw callback if we pass in a callback function
 	if (CallbackFunction)
 	{
-		RawCallback = [&, CallbackFunction](const sio::message::list& response)
+		//The library drops the callback on its network thread when the connection ends. What the callback
+		//captured belongs to the caller, so the last reference is always released on the game thread.
+		using FRawAck = TFunction<void(const sio::message::list&)>;
+		TSharedRef<FRawAck> SharedCallback(new FRawAck(MoveTemp(CallbackFunction)), [](FRawAck* Callback)
 		{
-			if (CallbackFunction != nullptr)
+			if (IsInGameThread() || !FTaskGraphInterface::IsRunning())
 			{
-				//Callback on game thread
-				if (bCallbackOnGameThread)
+				delete Callback;
+				return;
+			}
+			FCULambdaRunnable::RunShortLambdaOnGameThread([Callback]
+			{
+				delete Callback;
+			});
+		});
+
+		RawCallback = [&, SharedCallback](const sio::message::list& response)
+		{
+			//Callback on game thread
+			if (bCallbackOnGameThread)
+			{
+				FCULambdaRunnable::RunShortLambdaOnGameThread([SharedCallback, response]
 				{
-					FCULambdaRunnable::RunShortLambdaOnGameThread([&, CallbackFunction, response]
-					{
-						if (CallbackFunction)
-						{
-							CallbackFunction(response);
-						}
-					});
-				}
-				else
-				{
-					CallbackFunction(response);
-				}
+					(*SharedCallback)(response);
+				});
+			}
+			else
+			{
+				(*SharedCallback)(response);
 			}
 		};
 	}
