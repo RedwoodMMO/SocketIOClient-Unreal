@@ -192,7 +192,9 @@ namespace sio
         
         void send_connect();
         
-        void send_packet(packet& p);
+        void send_packet(packet& p, std::function<void (message::list const&)> const& ack = nullptr);
+        
+        void end_session();
         
         static event_listener s_null_event_listener;
         
@@ -301,15 +303,13 @@ namespace sio
         if(ack)
         {
             pack_id = s_global_event_id++;
-            std::lock_guard<std::mutex> guard(m_event_mutex);
-            m_acks[pack_id] = ack;
         }
         else
         {
             pack_id = -1;
         }
         packet p(m_nsp, msg_ptr,pack_id);
-        send_packet(p);
+        send_packet(p, ack);
     }
     
     void socket::impl::send_connect()
@@ -389,7 +389,10 @@ namespace sio
         }
         if(!m_connected)
         {
-            m_connected = true;
+			{
+				std::lock_guard<std::mutex> guard(m_packet_mutex);
+				m_connected = true;
+			}
             m_client->on_socket_opened(m_nsp);
 
             while (true) {
@@ -425,13 +428,7 @@ namespace sio
             m_connection_timer->cancel();
             m_connection_timer.reset();
         }
-        m_connected = false;
-		{
-			std::lock_guard<std::mutex> guard(m_packet_mutex);
-			while (!m_packet_queue.empty()) {
-				m_packet_queue.pop();
-			}
-		}
+        end_session();
         client->on_socket_closed(m_nsp);
         client->remove_socket(m_nsp);
     }
@@ -450,11 +447,7 @@ namespace sio
         NULL_GUARD(m_client);
         if(m_connected)
         {
-            m_connected = false;
-			std::lock_guard<std::mutex> guard(m_packet_mutex);
-            while (!m_packet_queue.empty()) {
-                m_packet_queue.pop();
-            }
+            end_session();
         }
 
         // The reply close() waits for can't arrive without a transport, finish now instead of when the timer runs out
@@ -474,6 +467,23 @@ namespace sio
                 });
             }
         }
+    }
+    
+    //No ack can come for a session that ended, so each callback would stay until the socket object goes.
+    //A packet that is queued after this goes out in the next session and keeps its callback.
+    void socket::impl::end_session()
+    {
+        std::map<unsigned int, std::function<void (message::list const&)> > dropped;
+        {
+            std::lock_guard<std::mutex> packet_guard(m_packet_mutex);
+            m_connected = false;
+            while (!m_packet_queue.empty()) {
+                m_packet_queue.pop();
+            }
+            std::lock_guard<std::mutex> event_guard(m_event_mutex);
+            dropped.swap(m_acks);
+        }
+        //The callbacks are destroyed here, outside of the locks: what they own can call this socket.
     }
     
     void socket::impl::on_message_packet(packet const& p)
@@ -624,10 +634,26 @@ namespace sio
         this->on_close();
     }
     
-    void socket::impl::send_packet(sio::packet &p)
+    void socket::impl::send_packet(sio::packet &p, std::function<void (message::list const&)> const& ack)
     {
         NULL_GUARD(m_client);
-        if(m_connected)
+        bool connected;
+        {
+            //One step with end_session, which runs on the network thread: it drops the callback of a
+            //packet of its session, and never the one of a packet that waits for the next session.
+            std::lock_guard<std::mutex> packet_guard(m_packet_mutex);
+            if(ack)
+            {
+                std::lock_guard<std::mutex> event_guard(m_event_mutex);
+                m_acks[p.get_pack_id()] = ack;
+            }
+            connected = m_connected;
+            if(!connected)
+            {
+                m_packet_queue.push(p);
+            }
+        }
+        if(connected)
         {
             while (true) {
 				m_packet_mutex.lock();
@@ -642,11 +668,6 @@ namespace sio
 				m_client->send(front_pack);
             }
             m_client->send(p);
-        }
-        else
-        {
-			std::lock_guard<std::mutex> guard(m_packet_mutex);
-            m_packet_queue.push(p);
         }
     }
     

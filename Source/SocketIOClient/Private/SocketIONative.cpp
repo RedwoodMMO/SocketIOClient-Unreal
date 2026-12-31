@@ -358,9 +358,25 @@ void FSocketIONative::EmitRaw(const FString& EventName, const sio::message::list
 	//Only have non-null raw callback if we pass in a callback function
 	if (CallbackFunction)
 	{
+		//The library drops the callback on its network thread when the connection ends. What the callback
+		//captured belongs to the caller, so the last reference is always released on the game thread.
+		using FRawAck = TFunction<void(const sio::message::list&)>;
+		TSharedRef<FRawAck> SharedCallback(new FRawAck(MoveTemp(CallbackFunction)), [](FRawAck* Callback)
+		{
+			if (IsInGameThread() || !FTaskGraphInterface::IsRunning())
+			{
+				delete Callback;
+				return;
+			}
+			FCULambdaRunnable::RunShortLambdaOnGameThread([Callback]
+			{
+				delete Callback;
+			});
+		});
+
 		//Weak self: ack arrives on the network thread, we may have been released
 		TWeakPtr<FSocketIONative> WeakSelf = AsShared();
-		RawCallback = [WeakSelf, CallbackFunction](const sio::message::list& response)
+		RawCallback = [WeakSelf, SharedCallback](const sio::message::list& response)
 		{
 			TSharedPtr<FSocketIONative> Self = WeakSelf.Pin();
 			if (!Self.IsValid())
@@ -368,23 +384,17 @@ void FSocketIONative::EmitRaw(const FString& EventName, const sio::message::list
 				return;
 			}
 
-			if (CallbackFunction != nullptr)
+			//Callback on game thread
+			if (Self->bCallbackOnGameThread)
 			{
-				//Callback on game thread
-				if (Self->bCallbackOnGameThread)
+				FCULambdaRunnable::RunShortLambdaOnGameThread([SharedCallback, response]
 				{
-					FCULambdaRunnable::RunShortLambdaOnGameThread([CallbackFunction, response]
-					{
-						if (CallbackFunction)
-						{
-							CallbackFunction(response);
-						}
-					});
-				}
-				else
-				{
-					CallbackFunction(response);
-				}
+					(*SharedCallback)(response);
+				});
+			}
+			else
+			{
+				(*SharedCallback)(response);
 			}
 		};
 	}
