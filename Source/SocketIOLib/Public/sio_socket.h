@@ -3,6 +3,7 @@
 #ifndef SIO_SOCKET_H
 #define SIO_SOCKET_H
 #include "sio_message.h"
+#include "SocketIOLib.h"
 #include <functional>
 namespace sio
 {
@@ -67,10 +68,16 @@ namespace sio
         void off_all();
         
         void close();
-        
+
+        // Re-sends the namespace connect if not connected. A connect the server rejected (connect error)
+        // is not retried automatically, call this to retry it (like socket.connect() in the JS client).
+        void connect();
+
         void on_error(error_listener const& l);
         
         void off_error();
+        
+        void set_auth(const sio::message::ptr& auth);
 
         void emit(std::string const& name, message::list const& msglist = nullptr, std::function<void (message::list const&)> const& ack = nullptr);
         

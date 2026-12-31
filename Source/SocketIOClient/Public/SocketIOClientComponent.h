@@ -14,6 +14,7 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FSIOCOpenEventSignature, FString,
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FSIOCCloseEventSignature, TEnumAsByte<ESIOConnectionCloseReason>, Reason);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FSIOCEventJsonSignature, FString, EventName, class USIOJsonValue*, EventData);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FSIOConnectionProblemSignature, int32, Attempts, int32,  NextAttemptInMs, float, TimeSinceConnected);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FSIOErrorSignature, FString, ErrorText);
 
 //For Direct Delegate Event Bind
 DECLARE_DYNAMIC_DELEGATE_OneParam(FSIOJsonValueSignature, USIOJsonValue*, EventData);
@@ -62,6 +63,10 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "SocketIO Events")
 	FSIOCEventSignature OnFail;
 
+	/** Received a socket.io error. */
+	UPROPERTY(BlueprintAssignable, Category = "SocketIO Events")
+	FSIOErrorSignature OnError;
+
 
 	/**
 	* Default connection params used on e.g. on begin play. Can be updated and re-used on custom connection.
@@ -84,11 +89,10 @@ public:
 	bool bUnbindEventsOnDisconnect;
 
 	/**
-	* If using a TLS url (or if forced) and setting this to false will not verify 
-	* the authenticity of the SSL certificate (i.e. asio::ssl::verify_none).
-	* 
-	* NOTE: Certification verification is currently not implemented; setting to true will
-	* always fail verification.
+	* If using a TLS url (or if forced), verify the server certificate against the engine's CA bundle
+	* and the url's host, plus the engine's certificate pinning. A failed check is reported through
+	* OnError with the reason. False accepts any certificate (i.e. asio::ssl::verify_none), e.g. for
+	* self-signed development servers.
 	*/
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SocketIO Connection Properties")
 	bool bShouldVerifyTLSCertificate;
@@ -178,6 +182,25 @@ public:
 	*/
 	UFUNCTION(BlueprintCallable, Category = "SocketIO Functions")
 	void ConnectWithParams(const FSIOConnectParams& InURLParams);
+
+	/**
+	* Replace the auth sent with every later connection attempt, including automatic reconnections.
+	* Call it as soon as your token refreshes, so a dropped connection comes back with valid credentials.
+	* If the server already rejected the auth (OnError), call Connect afterwards to retry. An open connection is unaffected.
+	*
+	* @param AuthToken sent as auth:{token:""}, omitted if empty
+	* @param ExtraAuth custom auth key:value pairs sent alongside the token
+	*/
+	UFUNCTION(BlueprintCallable, Category = "SocketIO Functions", meta = (AutoCreateRefTerm = "ExtraAuth"))
+	void SetAuth(const FString& AuthToken, const TMap<FString, FString>& ExtraAuth);
+
+	/**
+	* Replace the URL query sent with the next connect and automatic reconnections. An open connection is unaffected.
+	*
+	* @param Query key:value pairs, sent as url query params
+	*/
+	UFUNCTION(BlueprintCallable, Category = "SocketIO Functions")
+	void SetQuery(const TMap<FString, FString>& Query);
 
 	/**
 	* Disconnect from current socket.io server. This is an asynchronous action,
@@ -458,6 +481,11 @@ public:
 						TFunction< void(const FString&, const TSharedPtr<FJsonValue>&)> CallbackFunction,
 						const FString& Namespace = TEXT("/"),
 		ESIOThreadOverrideOption ThreadOverride = USE_DEFAULT);
+
+	void OnErrorEvent(TFunction< void(const FString&)> CallbackFunction,
+		const FString& Namespace = TEXT("/"),
+		ESIOThreadOverrideOption ThreadOverride = USE_DEFAULT);
+
 
 	/**
 	* Call function callback on receiving binary event. C++ only.

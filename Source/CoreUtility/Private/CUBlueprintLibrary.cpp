@@ -10,12 +10,12 @@
 #include "HAL/ThreadSafeBool.h"
 #include "RHI.h"
 #include "Misc/FileHelper.h"
+#include "Runtime/Launch/Resources/Version.h"
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 4
 #include "Decoders/OpusAudioInfo.h"
 #else
 #include "OpusAudioInfo.h"
 #endif
-#include "Runtime/Launch/Resources/Version.h"
 #include "Developer/TargetPlatform/Public/Interfaces/IAudioFormat.h"
 #include "CoreMinimal.h"
 #include "Engine/Engine.h"
@@ -27,6 +27,8 @@
 #include "TextureResource.h"
 #include "Audio.h"
 #include "Sound/SoundWaveProcedural.h"
+#include "Serialization/MemoryWriter.h"
+#include "Serialization/MemoryReader.h"
 
 #pragma warning( push )
 #pragma warning( disable : 5046)
@@ -94,7 +96,7 @@ UTexture2D* UCUBlueprintLibrary::Conv_BytesToTexture(const TArray<uint8>& InByte
 				ENQUEUE_RENDER_COMMAND(BytesToTextureCommand)(
 					[UpdateData](FRHICommandList& CommandList)
 				{
-					RHIUpdateTexture2D(
+					CommandList.UpdateTexture2D(
 						((FTextureResource*)UpdateData->Texture2D->GetResource())->GetTextureRHI()->GetTexture2D(),
 						0,
 						UpdateData->Region,
@@ -117,6 +119,9 @@ UTexture2D* UCUBlueprintLibrary::Conv_BytesToTexture(const TArray<uint8>& InByte
 //one static coder, created based on need
 TSharedPtr<FCUOpusCoder> OpusCoder;
 
+//the coder is stateful and shared, one conversion at a time
+FCriticalSection OpusCoderSection;
+
 TArray<uint8> UCUBlueprintLibrary::Conv_OpusBytesToWav(const TArray<uint8>& InBytes)
 {
 	//FCUScopeTimer Timer(TEXT("Conv_OpusBytesToWav"));
@@ -127,6 +132,7 @@ TArray<uint8> UCUBlueprintLibrary::Conv_OpusBytesToWav(const TArray<uint8>& InBy
 	{
 		return WavBytes;
 	}
+	FScopeLock Lock(&OpusCoderSection);
 	if (!OpusCoder)
 	{
 		OpusCoder = MakeShareable(new FCUOpusCoder());
@@ -134,10 +140,18 @@ TArray<uint8> UCUBlueprintLibrary::Conv_OpusBytesToWav(const TArray<uint8>& InBy
 
 	TArray<uint8> PCMBytes;
 	FCUOpusMinimalStream OpusStream;
-	OpusCoder->DeserializeMinimal(InBytes, OpusStream);
+	if (!OpusCoder->DeserializeMinimal(InBytes, OpusStream))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("OpusMinimal to Wave Failed. DeserializeMinimal returned false"));
+		return WavBytes;
+	}
 	if (OpusCoder->DecodeStream(OpusStream, PCMBytes))
 	{
-		SerializeWaveFile(WavBytes, PCMBytes.GetData(), PCMBytes.Num(), OpusCoder->Channels, OpusCoder->SampleRate);
+		//SerializeWaveFile asserts on an empty buffer, e.g. a stream with no packets
+		if (PCMBytes.Num() > 0)
+		{
+			SerializeWaveFile(WavBytes, PCMBytes.GetData(), PCMBytes.Num(), OpusCoder->Channels, OpusCoder->SampleRate);
+		}
 	}
 	else
 	{
@@ -146,6 +160,92 @@ TArray<uint8> UCUBlueprintLibrary::Conv_OpusBytesToWav(const TArray<uint8>& InBy
 
 	return WavBytes;
 }
+
+
+bool UCUBlueprintLibrary::ConvertWavToPCM(const TArray<uint8>& WavData, TArray<uint8>& OutPCMData, int32& OutSampleRate, int32& OutNumChannels, int32& OutBitsPerSample)
+{
+	if (WavData.Num() < 44) // WAV header is at least 44 bytes
+	{
+		UE_LOG(LogTemp, Error, TEXT("Invalid WAV file: too small"));
+		return false;
+	}
+
+	// Read WAV Header
+	const uint8* DataPtr = WavData.GetData();
+
+	// Check "RIFF" chunk
+	if (FMemory::Memcmp(DataPtr, "RIFF", 4) != 0)
+	{
+		UE_LOG(LogTemp, Error, TEXT("Invalid WAV file: missing RIFF header"));
+		return false;
+	}
+
+	// Check "WAVE" format
+	if (FMemory::Memcmp(DataPtr + 8, "WAVE", 4) != 0)
+	{
+		UE_LOG(LogTemp, Error, TEXT("Invalid WAV file: missing WAVE format"));
+		return false;
+	}
+
+	// Locate "fmt " chunk
+	int32 FmtChunkOffset = 12; // Start searching after "RIFFxxxxWAVE"
+	while (FmtChunkOffset + 8 < WavData.Num())
+	{
+		if (FMemory::Memcmp(DataPtr + FmtChunkOffset, "fmt ", 4) == 0)
+		{
+			break;
+		}
+		FmtChunkOffset += 1;
+	}
+
+	if (FmtChunkOffset + 24 > WavData.Num())
+	{
+		UE_LOG(LogTemp, Error, TEXT("Invalid WAV file: no 'fmt' chunk"));
+		return false;
+	}
+
+	// Read format info
+	int16 AudioFormat = *reinterpret_cast<const int16*>(DataPtr + FmtChunkOffset + 8);
+	OutNumChannels = *reinterpret_cast<const int16*>(DataPtr + FmtChunkOffset + 10);
+	OutSampleRate = *reinterpret_cast<const int32*>(DataPtr + FmtChunkOffset + 12);
+	OutBitsPerSample = *reinterpret_cast<const int16*>(DataPtr + FmtChunkOffset + 22);
+
+	if (AudioFormat != 1) // PCM format should be 1
+	{
+		UE_LOG(LogTemp, Error, TEXT("Unsupported WAV format: only PCM is supported"));
+		return false;
+	}
+
+	// Locate "data" chunk
+	int32 DataChunkOffset = FmtChunkOffset + 24;
+	while (DataChunkOffset + 8 < WavData.Num())
+	{
+		if (FMemory::Memcmp(DataPtr + DataChunkOffset, "data", 4) == 0)
+		{
+			break;
+		}
+		DataChunkOffset += 1;
+	}
+
+	if (DataChunkOffset + 8 > WavData.Num())
+	{
+		UE_LOG(LogTemp, Error, TEXT("Invalid WAV file: no 'data' chunk"));
+		return false;
+	}
+
+	// Extract PCM Data
+	int32 PCMSize = *reinterpret_cast<const int32*>(DataPtr + DataChunkOffset + 4);
+	if (DataChunkOffset + 8 + PCMSize > WavData.Num())
+	{
+		UE_LOG(LogTemp, Error, TEXT("Invalid WAV file: PCM data size mismatch"));
+		return false;
+	}
+
+	OutPCMData.Append(DataPtr + DataChunkOffset + 8, PCMSize);
+
+	return true;
+}
+
 
 TArray<uint8> UCUBlueprintLibrary::Conv_PCMToWav(const TArray<uint8>& InPCM, int32 SampleRate, int32 Channels)
 {
@@ -167,9 +267,19 @@ TArray<uint8> UCUBlueprintLibrary::Conv_WavBytesToOpus(const TArray<uint8>& InBy
 		return OpusBytes;
 	}
 
+	FScopeLock Lock(&OpusCoderSection);
 	if (!OpusCoder)
 	{
 		OpusCoder = MakeShareable(new FCUOpusCoder());
+	}
+
+	//The stream doesn't carry rate or channels, so a wav that doesn't match the coder
+	//would decode back at the wrong speed
+	if ((int32)*WaveInfo.pSamplesPerSec != OpusCoder->SampleRate || (int32)*WaveInfo.pChannels != OpusCoder->Channels)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("Conv_WavBytesToOpus: wav is %d Hz, %d ch but the coder is %d Hz, %d ch. Resample it first."),
+			(int32)*WaveInfo.pSamplesPerSec, (int32)*WaveInfo.pChannels, OpusCoder->SampleRate, OpusCoder->Channels);
+		return OpusBytes;
 	}
 
 	TArray<uint8> PCMBytes = TArray<uint8>(WaveInfo.SampleDataStart, WaveInfo.SampleDataSize);
@@ -236,9 +346,15 @@ TArray<uint8> UCUBlueprintLibrary::Conv_SoundWaveToWavBytes(USoundWave* SoundWav
 
 void UCUBlueprintLibrary::Conv_CompactBytesToTransforms(const TArray<uint8>& InCompactBytes, TArray<FTransform>& OutTransforms)
 {	
+	//must be a whole number of floats before we copy into the float view
+	if (InCompactBytes.Num() % 4 != 0)
+	{
+		UE_LOG(LogTemp, Log, TEXT("Conv_CompactBytesToTransforms::byte array is not divisible by 4"));
+		return;
+	}
+
 	TArray<float> FloatView;
 	FloatView.SetNumUninitialized(InCompactBytes.Num() / 4);
-	FPlatformMemory::Memcpy(FloatView.GetData(), InCompactBytes.GetData(), InCompactBytes.Num());
 
 	//is our float array exactly divisible by 9?
 	if (FloatView.Num() % 9 != 0)
@@ -246,6 +362,8 @@ void UCUBlueprintLibrary::Conv_CompactBytesToTransforms(const TArray<uint8>& InC
 		UE_LOG(LogTemp, Log, TEXT("Conv_CompactBytesToTransforms::float array is not divisible by 9"));
 		return;
 	}
+
+	FPlatformMemory::Memcpy(FloatView.GetData(), InCompactBytes.GetData(), InCompactBytes.Num());
 
 	int32 TransformNum = FloatView.Num() / 9;
 	OutTransforms.SetNumUninitialized(TransformNum);
@@ -258,9 +376,15 @@ void UCUBlueprintLibrary::Conv_CompactBytesToTransforms(const TArray<uint8>& InC
 
 void UCUBlueprintLibrary::Conv_CompactPositionBytesToTransforms(const TArray<uint8>& InCompactBytes, TArray<FTransform>& OutTransforms)
 {
+	//must be a whole number of floats before we copy into the float view
+	if (InCompactBytes.Num() % 4 != 0)
+	{
+		UE_LOG(LogTemp, Log, TEXT("Conv_CompactPositionBytesToTransforms::byte array is not divisible by 4"));
+		return;
+	}
+
 	TArray<float> FloatView;
 	FloatView.SetNumUninitialized(InCompactBytes.Num() / 4);
-	FPlatformMemory::Memcpy(FloatView.GetData(), InCompactBytes.GetData(), InCompactBytes.Num());
 
 	//is our float array exactly divisible by 3?
 	if (FloatView.Num() % 3 != 0)
@@ -268,6 +392,8 @@ void UCUBlueprintLibrary::Conv_CompactPositionBytesToTransforms(const TArray<uin
 		UE_LOG(LogTemp, Log, TEXT("Conv_CompactPositionBytesToTransforms::float array is not divisible by 3"));
 		return;
 	}
+
+	FPlatformMemory::Memcpy(FloatView.GetData(), InCompactBytes.GetData(), InCompactBytes.Num());
 
 	int32 TransformNum = FloatView.Num() / 3;
 	OutTransforms.SetNumUninitialized(TransformNum);
@@ -384,7 +510,7 @@ TFuture<UTexture2D*> UCUBlueprintLibrary::Conv_BytesToTexture_Async(const TArray
 		ENQUEUE_RENDER_COMMAND(BytesToTextureAsyncCommand)(
 			[UpdateData](FRHICommandList& CommandList)
 		{
-			RHIUpdateTexture2D(
+			CommandList.UpdateTexture2D(
 				((FTextureResource*)UpdateData->Texture2D->GetResource())->GetTextureRHI()->GetTexture2D(),
 				0,
 				UpdateData->Region,
@@ -571,6 +697,70 @@ void UCUBlueprintLibrary::CallFunctionOnThreadGraphReturn(const FString& Functio
 	default:
 		break;
 	}
+}
+
+bool UCUBlueprintLibrary::SerializeStruct(UStruct* Struct, void* StructPtr, TArray<uint8>& OutBytes)
+{
+	if (!Struct || !StructPtr)
+	{
+		return false;
+	}
+
+	FMemoryWriter MemoryWriter(OutBytes, true);
+	Struct->SerializeBin(MemoryWriter, StructPtr);
+
+	return true;
+}
+
+bool UCUBlueprintLibrary::DeserializeStruct(UStruct* Struct, void* StructPtr, const TArray<uint8>& InBytes)
+{
+	if (!Struct || !StructPtr || InBytes.Num() == 0)
+	{
+		return false;
+	}
+
+	FMemoryReader MemoryReader(InBytes, true);
+
+	//Bi-directional, also works as a deserialization
+	Struct->SerializeBin(MemoryReader, StructPtr);
+
+	return true;
+}
+
+DEFINE_FUNCTION(UCUBlueprintLibrary::execBytesToStruct)
+{
+	// Extract the parameters
+	P_GET_TARRAY_REF(uint8, InBytes);
+	Stack.StepCompiledIn<FStructProperty>(NULL);
+	FStructProperty* StructProp = CastField<FStructProperty>(Stack.MostRecentProperty);
+	void* StructPtr = Stack.MostRecentPropertyAddress;
+
+	P_FINISH;
+
+	// Deserialize the struct
+	bool bSuccess = DeserializeStruct(StructProp->Struct, StructPtr, InBytes);
+
+	// Return the success status
+	*(bool*)RESULT_PARAM = bSuccess;
+}
+
+//custom thunk needed to handle wildcard structs
+DEFINE_FUNCTION(UCUBlueprintLibrary::execStructToBytes)
+{
+	// Extract the parameters
+	Stack.StepCompiledIn<FStructProperty>(NULL);
+	FStructProperty* StructProp = CastField<FStructProperty>(Stack.MostRecentProperty);
+	void* StructPtr = Stack.MostRecentPropertyAddress;
+
+	P_GET_TARRAY_REF(uint8, OutBytes);
+
+	P_FINISH;
+
+	// Serialize the struct
+	bool bSuccess = SerializeStruct(StructProp->Struct, StructPtr, OutBytes);
+
+	// Return the success status
+	*(bool*)RESULT_PARAM = bSuccess;
 }
 
 #pragma warning( pop )

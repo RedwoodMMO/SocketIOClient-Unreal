@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstdarg>
 #include <functional>
+#include <atomic>
 
 #if defined(DEBUG) && DEBUG
 #define LOG(x) std::cout << x
@@ -155,12 +156,15 @@ namespace sio
         void off_error();
         
         void close();
-        
+
+        void connect();
+
         void emit(std::string const& name, message::list const& msglist, std::function<void (message::list const&)> const& ack);
         
         std::string const& get_namespace() const {return m_nsp;}
 
         std::string const& get_socket_id() const { return m_socket_id; }
+        void set_auth(const message::ptr& auth) { m_auth = auth; }
         
     protected:
         void on_connected();
@@ -199,6 +203,9 @@ namespace sio
         sio::client_impl_base *m_client;
         
         bool m_connected;
+        // Namespace connect was rejected by the server (connect error). Like the JS client, don't
+        // re-send it on transport (re)open until connect() is called explicitly.
+        std::atomic<bool> m_rejected;
 		std::string m_nsp;
 		message::ptr m_auth;
 
@@ -211,7 +218,15 @@ namespace sio
         error_listener m_error_listener;
         
         std::unique_ptr<asio_sockio::system_timer> m_connection_timer;
-        
+
+        // close() is waiting on m_connection_timer for a reply, to its DISCONNECT or to a CONNECT still in flight
+        std::atomic<bool> m_close_pending{false};
+
+        // on_close() can be reached from two threads at once: the io thread
+        // (close-timer callback) and the client's teardown thread
+        // (~client_impl invokes it directly). Only one may run the teardown.
+        std::atomic<bool> m_close_invoked;
+
         std::queue<packet> m_packet_queue;
         
         std::mutex m_event_mutex;
@@ -261,8 +276,10 @@ namespace sio
     socket::impl::impl(client_impl_base *client,std::string const& nsp, message::ptr const& auth):
         m_client(client),
         m_connected(false),
+        m_rejected(false),
         m_nsp(nsp),
-        m_auth(auth)
+        m_auth(auth),
+        m_close_invoked(false)
     {
         NULL_GUARD(client);
         if(m_client->opened())
@@ -300,12 +317,17 @@ namespace sio
     void socket::impl::send_connect()
     {
         NULL_GUARD(m_client);
-        packet p(packet::type_connect, m_nsp, m_auth);
+        m_close_pending = false;    // a new CONNECT replaces any earlier close
+        packet p(packet::type_connect, m_nsp, m_client->resolve_auth(m_auth));
         m_client->send(p);
         m_connection_timer.reset(new asio_sockio::system_timer(m_client->get_io_service()));
         lib::error_code ec;
         m_connection_timer->expires_from_now(std::chrono::milliseconds(20000), ec);
-        m_connection_timer->async_wait(std::bind(&socket::impl::timeout_connection,this, std::placeholders::_1));
+        // No lifetime pin here: send_connect can run inside client_impl::socket(),
+        // which holds m_socket_mutex across construction — a find_socket lookup
+        // would relock the held mutex. Cancellation-at-teardown is instead
+        // covered by timeout_connection checking ec before touching any member.
+        m_connection_timer->async_wait(std::bind(&socket::impl::timeout_connection, this, std::placeholders::_1));
     }
     
     void socket::impl::close()
@@ -320,12 +342,46 @@ namespace sio
             {
                 m_connection_timer.reset(new asio_sockio::system_timer(m_client->get_io_service()));
             }
+            // Pin the owning socket so the deferred on_close can never run on
+            // a freed impl. If the socket is no longer registered, teardown is
+            // already being handled elsewhere — skip the deferred close.
+            sio::socket::ptr self = m_client->find_socket(m_nsp);
+            if(!self)
+            {
+                return;
+            }
             lib::error_code ec;
             m_connection_timer->expires_from_now(std::chrono::milliseconds(3000), ec);
-            m_connection_timer->async_wait(std::bind(&socket::impl::on_close, this));
+            m_connection_timer->async_wait([this, self](const asio_sockio::error_code& timer_ec)
+            {
+                // Cancelled (connection re-established, or teardown already ran
+                // on_close directly) — the deferred close must not fire.
+                if(timer_ec)
+                {
+                    return;
+                }
+                on_close();
+            });
+            m_close_pending = true;
+        }
+        else if(!m_rejected && !m_client->opened())
+        {
+            // The whole client is closing, so a CONNECT still in flight won't be answered either
+            m_close_pending = true;
         }
     }
     
+    void socket::impl::connect()
+    {
+        NULL_GUARD(m_client);
+        m_rejected = false;
+        // An armed connection timer means a connect is already in flight
+        if(!m_connected && !m_connection_timer && m_client->opened())
+        {
+            send_connect();
+        }
+    }
+
     void socket::impl::on_connected()
     {
         if(m_connection_timer)
@@ -355,6 +411,13 @@ namespace sio
     
     void socket::impl::on_close()
     {
+        // The close-timer callback (io thread) and ~client_impl's direct call
+        // (teardown thread) can both reach this on a live socket; teardown is
+        // terminal (remove_socket below), so it must run exactly once.
+        if(m_close_invoked.exchange(true))
+        {
+            return;
+        }
         NULL_GUARD(m_client);
         sio::client_impl_base *client = m_client;
         m_client = NULL;
@@ -378,6 +441,10 @@ namespace sio
     
     void socket::impl::on_open()
     {
+        if(m_rejected)
+        {
+            return;
+        }
         send_connect();
     }
     
@@ -394,6 +461,24 @@ namespace sio
 				}
 			}
             drop_acks();
+        }
+
+        // The reply close() waits for can't arrive without a transport, finish now instead of when the timer runs out
+        if(m_close_pending && m_connection_timer)
+        {
+            sio::socket::ptr self = m_client->find_socket(m_nsp);
+            if(self)
+            {
+                lib::error_code ec;
+                m_connection_timer->expires_from_now(std::chrono::milliseconds(0), ec);
+                m_connection_timer->async_wait([this, self](const asio_sockio::error_code& timer_ec)
+                {
+                    if(!timer_ec)
+                    {
+                        on_close();
+                    }
+                });
+            }
         }
     }
     
@@ -483,6 +568,17 @@ namespace sio
             case packet::type_error:
             {
                 LOG("Received Message type (ERROR)"<<std::endl);
+                // Connect error (e.g. auth rejected): keep the socket and its bindings instead of letting the
+                // connection timeout remove it, but don't retry until connect() is called (JS client behavior).
+                if(!m_connected)
+                {
+                    m_rejected = true;
+                    if(m_connection_timer)
+                    {
+                        m_connection_timer->cancel();
+                        m_connection_timer.reset();
+                    }
+                }
                 this->on_socketio_error(p.get_message());
                 break;
             }
@@ -532,11 +628,14 @@ namespace sio
     
     void socket::impl::timeout_connection(const lib::error_code &ec)
     {
-        NULL_GUARD(m_client);
+        // Check the timer result before touching any member: on cancellation
+        // during teardown `this` may already be freed (constructor-armed timer
+        // has no lifetime pin — see send_connect).
         if(ec)
         {
             return;
         }
+        NULL_GUARD(m_client);
         m_connection_timer.reset();
         LOG("Connection timeout,close socket."<<std::endl);
         //Should close socket if no connected message arrive.Otherwise we'll never ask for open again.
@@ -614,7 +713,12 @@ namespace sio
     {
         m_impl->close();
     }
-    
+
+    void socket::connect()
+    {
+        m_impl->connect();
+    }
+
     void socket::on_error(error_listener const& l)
     {
         m_impl->on_error(l);
@@ -623,6 +727,11 @@ namespace sio
     void socket::off_error()
     {
         m_impl->off_error();
+    }
+
+    void socket::set_auth(const sio::message::ptr& auth)
+    {
+        m_impl->set_auth(auth);
     }
 
     void socket::emit(std::string const& name, message::list const& msglist, std::function<void (message::list const&)> const& ack)

@@ -9,16 +9,19 @@
 #include "SIOJConvert.h"
 #include "SIOMessageConvert.h"
 #include "CoreMinimal.h"
+#include "HAL/CriticalSection.h"
+#include <atomic>
+#include "SocketIONative.generated.h"
 
 UENUM(BlueprintType)
-enum ESIOConnectionCloseReason
+enum ESIOConnectionCloseReason : int
 {
 	CLOSE_REASON_NORMAL,
 	CLOSE_REASON_DROP
 };
 
 UENUM(BlueprintType)
-enum ESIOThreadOverrideOption
+enum ESIOThreadOverrideOption : int
 {
 	USE_DEFAULT,
 	USE_GAME_THREAD,
@@ -39,7 +42,7 @@ struct FSIOBoundEvent
 	}
 };
 
-class SOCKETIOCLIENT_API FSocketIONative
+class SOCKETIOCLIENT_API FSocketIONative : public TSharedFromThis<FSocketIONative>
 {
 public:
 	/** By default TLS verification is off. TLS mode will be set by URL on connect.*/
@@ -51,6 +54,7 @@ public:
 	TFunction<void(const FString& Namespace)> OnNamespaceConnectedCallback;			//TFunction<void(const FString& Namespace)>
 	TFunction<void(const FString& Namespace)> OnNamespaceDisconnectedCallback;		//TFunction<void(const FString& Namespace)>
 	TFunction<void(const uint32 AttemptCount, const uint32 DelayInMs)> OnReconnectionCallback;
+	TFunction<void(const FString& Error)> OnErrorCallback;
 	TFunction<void()> OnFailCallback;			
 
 	//Map for all native functions bound to this socket
@@ -59,7 +63,10 @@ public:
 	/** Address& Port, Path, Query, Headers, & Auth message */
 	FSIOConnectParams URLParams;
 
-	/** The number of attempts before giving up. 0 = infinity. Set before connecting*/
+	/** Never stop reconnecting. NB: 0 means zero attempts, not infinity. */
+	static constexpr uint32 UnlimitedReconnectionAttempts = 0xFFFFFFFFu;
+
+	/** The number of attempts before giving up. Default: UnlimitedReconnectionAttempts. Set before connecting*/
 	uint32 MaxReconnectionAttempts;
 
 	/** in milliseconds, default is 5000 */
@@ -67,6 +74,9 @@ public:
 
 	/** Whether this instance has a currently live connection to the server. */
 	bool bIsConnected;
+
+	/** Goes up with every connection, before bIsConnected is set. Tells a reconnect that happened between two looks at bIsConnected. */
+	std::atomic<uint32> ConnectionNumber{0};
 
 	/** When connected this session id will be valid and contain a unique Id. */
 	FString SessionId;
@@ -115,8 +125,36 @@ public:
 	*/
 	void Connect(const FSIOConnectParams& ConnectParams);
 
-	/** 
-	* Join a desired namespace. Keep in mind that emitting to a namespace will auto-join it
+	/**
+	* Replace the auth sent with every later namespace connect, including automatic reconnections.
+	* Call it as soon as your token refreshes, so a dropped connection comes back with valid credentials.
+	* If a namespace connect was already rejected (OnError), call Connect/JoinNamespace afterwards to retry it.
+	* An open connection is unaffected. Call it on the game thread, like Connect.
+	*
+	* @param InAuthToken sent as auth:{token:""}, omitted if empty
+	* @param InExtraAuth custom auth key:value pairs sent alongside the token
+	*/
+	void SetAuth(const FString& InAuthToken, const TMap<FString, FString>& InExtraAuth = TMap<FString, FString>());
+
+	/**
+	* Ask for the auth on each namespace connect instead of using the SetAuth/Connect value.
+	* Returning an invalid pointer sends no auth, pass nullptr to go back to the stored value. Prefer SetAuth for simple token swaps.
+	*
+	* Thread safety: the Provider is usually called on the network thread, but may also run on the calling thread
+	* (while holding the client's socket lock) when joining a namespace. It must only read self-guarded data
+	* (no UObjects/game-thread state), return immediately, and never call back into this client.
+	*/
+	void SetAuthProvider(TFunction<TSharedPtr<FJsonObject>()> Provider);
+
+	/**
+	* Replace the URL query sent with the next connect and automatic reconnections, also if a Connect() is already queued.
+	* An open connection is unaffected. Call it on the game thread, like Connect.
+	*/
+	void SetQuery(const TMap<FString, FString>& InQuery);
+
+	/**
+	* Join a desired namespace. Keep in mind that emitting to a namespace will auto-join it.
+	* Also retries the namespace connect if the server rejected it earlier.
 	*/
 	void JoinNamespace(const FString& Namespace);
 
@@ -133,6 +171,9 @@ public:
 	void Disconnect();
 
 	void SyncDisconnect();
+
+	/** Blocks until the network thread has stopped, no callbacks fired. Call before releasing the last reference. */
+	void SyncShutdown();
 
 	void ClearAllCallbacks();
 
@@ -346,6 +387,15 @@ public:
 		const FString& Namespace = TEXT("/"),
 		ESIOThreadOverrideOption CallbackThread = USE_DEFAULT);
 
+
+	void OnError(TFunction< void(const FString&)> CallbackFunction,
+		const FString& Namespace /*= FString(TEXT("/"))*/,
+		ESIOThreadOverrideOption CallbackThread /*= USE_DEFAULT*/);
+
+	void OnRawError(TFunction< void(const sio::message::ptr&)> CallbackFunction,
+		const FString& Namespace /*= FString(TEXT("/"))*/,
+		ESIOThreadOverrideOption CallbackThread /*= USE_DEFAULT*/);
+
 	/**
 	* Call function callback on receiving binary event. C++ only.
 	* NB: Does not get added to FSocketIONative event map (use OnEvent)!
@@ -387,6 +437,21 @@ protected:
 	void SyncPrivateClientToTLSMode(const FString& URL);
 
 	void InitPrivateClient(const bool bShouldUseTlsLibraries = false, const bool bShouldVerifyTLSCertificate = false);
+
+	/** Auth read by the network thread on every namespace connect, written by Connect and the setters.
+	Declared before PrivateClient so they outlive the network thread, which PrivateClient joins on destruction. */
+	FCriticalSection AuthLock;
+	sio::message::ptr LatestAuth;
+	TFunction<TSharedPtr<FJsonObject>()> AuthProvider;
+	/** Bumped by SetAuth, so a Connect() queued before it doesn't overwrite the newer auth */
+	uint32 AuthVersion = 0;
+
+	/** Query read by the network thread before each connection attempt, written by Connect and SetQuery.
+	Declared before PrivateClient so they outlive the network thread (same as the auth members above). */
+	FCriticalSection QueryLock;
+	std::map<std::string, std::string> LatestQuery;
+	/** Bumped by SetQuery, so a Connect() queued before it doesn't overwrite the newer query */
+	uint32 QueryVersion = 0;
 
 	TSharedPtr<sio::client> PrivateClient;
 };

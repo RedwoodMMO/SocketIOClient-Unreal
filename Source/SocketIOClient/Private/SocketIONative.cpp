@@ -8,6 +8,7 @@
 #include "sio_client.h"
 #include "sio_message.h"
 #include "sio_socket.h"
+#include "Misc/ScopeLock.h"
 
 FSocketIONative::FSocketIONative(const bool bForceTLS, const bool bShouldVerifyTLSCertificate)
 {
@@ -15,7 +16,7 @@ FSocketIONative::FSocketIONative(const bool bForceTLS, const bool bShouldVerifyT
 	SessionId = TEXT("Invalid");
 	LastSessionId = TEXT("None");
 	bIsConnected = false;
-	MaxReconnectionAttempts = -1;
+	MaxReconnectionAttempts = UnlimitedReconnectionAttempts;
 	ReconnectionDelay = 5000;
 	bCallbackOnGameThread = true;
 	bUnbindEventsOnDisconnect = false;
@@ -31,6 +32,30 @@ void FSocketIONative::InitPrivateClient(const bool bShouldUseTlsLibraries /*= fa
 	bIsSetupForTLS = bShouldUseTlsLibraries;
 	bUsingTLSCertVerification = bShouldVerifyTLSCertificate;
 	PrivateClient = MakeShareable(new sio::client(bShouldUseTlsLibraries, bUsingTLSCertVerification));
+
+	//Asked on every namespace connect, so automatic reconnections send the latest auth.
+	//A custom provider is copied out and called outside the lock.
+	PrivateClient->set_auth_provider([this]
+	{
+		TFunction<TSharedPtr<FJsonObject>()> Provider;
+		{
+			FScopeLock Lock(&AuthLock);
+			if (!AuthProvider)
+			{
+				return LatestAuth;
+			}
+			Provider = AuthProvider;
+		}
+		const TSharedPtr<FJsonObject> Auth = Provider();
+		return Auth.IsValid() ? USIOMessageConvert::ToSIOMessage(MakeShared<FJsonValueObject>(Auth)) : sio::message::ptr();
+	});
+
+	//Asked before every connection attempt dials, so automatic reconnections send the latest query
+	PrivateClient->set_query_provider([this]
+	{
+		FScopeLock Lock(&QueryLock);
+		return LatestQuery;
+	});
 }
 
 void FSocketIONative::Connect(const FSIOConnectParams& InConnectParams)
@@ -42,48 +67,80 @@ void FSocketIONative::Connect(const FSIOConnectParams& InConnectParams)
 	}
 
 	SyncPrivateClientToTLSMode(URLParams.AddressAndPort);
-	
+
 	//Fill std types before going to background thread.
 
 	std::string StdAddressString = USIOMessageConvert::StdString(URLParams.AddressAndPort);
 	std::string StdPathString = USIOMessageConvert::StdString(URLParams.Path);
 	std::map<std::string, std::string> QueryMap = {};
 	std::map<std::string, std::string> HeadersMap = {};
-	sio::message::ptr AuthMessage = sio::object_message::create();
-	if (!URLParams.AuthToken.IsEmpty())
-	{
-		AuthMessage->get_map()["token"] = sio::string_message::create(USIOMessageConvert::StdString(URLParams.AuthToken));
-	}
-	if (URLParams.ExtraAuth.Num() > 0)
-	{
-		TArray<FString> Keys;
-		URLParams.ExtraAuth.GetKeys(Keys);
-
-		for (const FString& Key : Keys)
-		{
-			std::string StdKey = USIOMessageConvert::StdString(Key);
-			std::string StdValue = USIOMessageConvert::StdString(URLParams.ExtraAuth[Key]);
-			AuthMessage->get_map()[StdKey] = sio::string_message::create(StdValue);
-		}
-	}
+	sio::message::ptr AuthMessage = USIOMessageConvert::ToSIOAuthMessage(URLParams.AuthToken, URLParams.ExtraAuth);
 
 	QueryMap = USIOMessageConvert::FStringMapToStdStringMap(URLParams.Query);
 	HeadersMap = USIOMessageConvert::FStringMapToStdStringMap(URLParams.Headers);
 
-	//Connect to the server on a background thread so it never blocks
-	FCULambdaRunnable::RunLambdaOnBackGroundThread([&, StdAddressString, StdPathString, QueryMap, HeadersMap, AuthMessage]
+	uint32 AuthVersionAtConnect;
 	{
-		PrivateClient->set_reconnect_attempts(MaxReconnectionAttempts);
-		PrivateClient->set_reconnect_delay(ReconnectionDelay);
-		PrivateClient->set_path(StdPathString);
+		FScopeLock Lock(&AuthLock);
+		AuthVersionAtConnect = AuthVersion;
+	}
+
+	uint32 QueryVersionAtConnect;
+	{
+		FScopeLock Lock(&QueryLock);
+		QueryVersionAtConnect = QueryVersion;
+	}
+
+	//Connect to the server on a background thread so it never blocks. Weak self: we may be released before this runs
+	TWeakPtr<FSocketIONative> WeakSelf = AsShared();
+	FCULambdaRunnable::RunLambdaOnBackGroundThread([WeakSelf, StdAddressString, StdPathString, QueryMap, HeadersMap, AuthMessage, AuthVersionAtConnect, QueryVersionAtConnect]
+	{
+		TSharedPtr<FSocketIONative> Self = WeakSelf.Pin();
+		if (!Self.IsValid() || !Self->PrivateClient.IsValid())
+		{
+			return;
+		}
+
+		Self->PrivateClient->set_reconnect_attempts(Self->MaxReconnectionAttempts);
+		Self->PrivateClient->set_reconnect_delay(Self->ReconnectionDelay);
+		Self->PrivateClient->set_path(StdPathString);
+
+		//Only a connect that goes ahead replaces the auth, and a SetAuth made after this Connect() was queued stays
+		auto UpdateLatestAuth = [&Self, &AuthMessage, AuthVersionAtConnect]
+		{
+			FScopeLock Lock(&Self->AuthLock);
+			if (Self->AuthVersion == AuthVersionAtConnect)
+			{
+				Self->LatestAuth = AuthMessage;
+			}
+		};
+
+		//Same for the query, and a SetQuery made after this Connect() was queued stays
+		auto UpdateLatestQuery = [&Self, &QueryMap, QueryVersionAtConnect]
+		{
+			FScopeLock Lock(&Self->QueryLock);
+			if (Self->QueryVersion == QueryVersionAtConnect)
+			{
+				Self->LatestQuery = QueryMap;
+			}
+		};
 
 		//close and reconnect if different url
-		if(PrivateClient->opened())
+		if(Self->PrivateClient->opened())
 		{
-			if (PrivateClient->get_url() != StdAddressString)
+			if (Self->PrivateClient->get_url() != StdAddressString)
 			{
 				//sync close to re-open
-				PrivateClient->sync_close();
+				Self->PrivateClient->sync_close();
+			}
+			else if (!Self->bIsConnected)
+			{
+				//transport is up but the default namespace isn't, e.g. the server rejected its auth. Retry it.
+				UE_LOG(SocketIO, Log, TEXT("SocketIO retrying namespace connect to %s"), UTF8_TO_TCHAR(StdAddressString.c_str()));
+				UpdateLatestAuth();
+				UpdateLatestQuery();
+				Self->PrivateClient->socket("/")->connect();
+				return;
 			}
 			else
 			{
@@ -92,7 +149,10 @@ void FSocketIONative::Connect(const FSIOConnectParams& InConnectParams)
 				return;
 			}
 		}
-		PrivateClient->connect(StdAddressString, QueryMap, HeadersMap, AuthMessage);
+
+		UpdateLatestAuth();
+		UpdateLatestQuery();
+		Self->PrivateClient->connect(StdAddressString, QueryMap, HeadersMap, AuthMessage);
 	});
 }
 
@@ -106,10 +166,37 @@ void FSocketIONative::Connect(const FString& InAddressAndPort)
 	Connect(URLParams);
 }
 
+void FSocketIONative::SetAuth(const FString& InAuthToken, const TMap<FString, FString>& InExtraAuth /*= TMap<FString, FString>()*/)
+{
+	URLParams.AuthToken = InAuthToken;
+	URLParams.ExtraAuth = InExtraAuth;
+
+	sio::message::ptr AuthMessage = USIOMessageConvert::ToSIOAuthMessage(InAuthToken, InExtraAuth);
+	FScopeLock Lock(&AuthLock);
+	LatestAuth = MoveTemp(AuthMessage);
+	++AuthVersion;
+}
+
+void FSocketIONative::SetAuthProvider(TFunction<TSharedPtr<FJsonObject>()> Provider)
+{
+	FScopeLock Lock(&AuthLock);
+	AuthProvider = MoveTemp(Provider);
+}
+
+void FSocketIONative::SetQuery(const TMap<FString, FString>& InQuery)
+{
+	URLParams.Query = InQuery;
+
+	std::map<std::string, std::string> Query = USIOMessageConvert::FStringMapToStdStringMap(InQuery);
+	FScopeLock Lock(&QueryLock);
+	LatestQuery = MoveTemp(Query);
+	++QueryVersion;
+}
+
 void FSocketIONative::JoinNamespace(const FString& Namespace)
 {
-	//just referencing the namespace will join it
-	PrivateClient->socket(USIOMessageConvert::StdString(Namespace));
+	//just referencing the namespace will join it, connect() retries it if it was rejected
+	PrivateClient->socket(USIOMessageConvert::StdString(Namespace))->connect();
 }
 
 void FSocketIONative::LeaveNamespace(const FString& Namespace)
@@ -118,13 +205,11 @@ void FSocketIONative::LeaveNamespace(const FString& Namespace)
 }
 
 void FSocketIONative::Disconnect()
-{	
-	//Ensure disconnected callback is called first because we 
-	//clear all callbacks for stability.
-	if (OnDisconnectedCallback)
-	{
-		OnDisconnectedCallback(ESIOConnectionCloseReason::CLOSE_REASON_NORMAL);
-	}
+{
+	// OnDisconnectedCallback is fired asynchronously by the close_listener registered in
+	// SetupInternalCallbacks, after PrivateClient->close() completes. Firing it
+	// synchronously here would run while opened() is still true, so any handler that
+	// tries to reconnect would be rejected by Connect()'s !opened() guard.
 	bIsConnected = false;
 
 	if (bUnbindEventsOnDisconnect)
@@ -165,6 +250,16 @@ void FSocketIONative::SyncDisconnect()
 	}
 }
 
+void FSocketIONative::SyncShutdown()
+{
+	bIsConnected = false;
+
+	if (PrivateClient.IsValid())
+	{
+		PrivateClient->sync_close();
+	}
+}
+
 void FSocketIONative::ClearAllCallbacks()
 {
 	PrivateClient->clear_socket_listeners();
@@ -177,6 +272,7 @@ void FSocketIONative::ClearAllCallbacks()
 	OnNamespaceDisconnectedCallback = nullptr;
 	OnReconnectionCallback = nullptr;
 	OnFailCallback = nullptr;
+	OnErrorCallback = nullptr;
 }
 
 void FSocketIONative::Emit(const FString& EventName, const TSharedPtr<FJsonValue>& Message /*= nullptr*/, TFunction< void(const TArray<TSharedPtr<FJsonValue>>&)> CallbackFunction /*= nullptr*/, const FString& Namespace /*= FString(TEXT("/"))*/)
@@ -186,7 +282,7 @@ void FSocketIONative::Emit(const FString& EventName, const TSharedPtr<FJsonValue
 	//Only bind the raw callback if we pass in a callback ourselves;
 	if (CallbackFunction)
 	{
-		RawCallback = [&, CallbackFunction](const sio::message::list& MessageList)
+		RawCallback = [CallbackFunction](const sio::message::list& MessageList)
 		{
 			TArray<TSharedPtr<FJsonValue>> ValueArray;
 
@@ -278,10 +374,18 @@ void FSocketIONative::EmitRaw(const FString& EventName, const sio::message::list
 			});
 		});
 
-		RawCallback = [&, SharedCallback](const sio::message::list& response)
+		//Weak self: ack arrives on the network thread, we may have been released
+		TWeakPtr<FSocketIONative> WeakSelf = AsShared();
+		RawCallback = [WeakSelf, SharedCallback](const sio::message::list& response)
 		{
+			TSharedPtr<FSocketIONative> Self = WeakSelf.Pin();
+			if (!Self.IsValid())
+			{
+				return;
+			}
+
 			//Callback on game thread
-			if (bCallbackOnGameThread)
+			if (Self->bCallbackOnGameThread)
 			{
 				FCULambdaRunnable::RunShortLambdaOnGameThread([SharedCallback, response]
 				{
@@ -318,7 +422,7 @@ void FSocketIONative::OnEvent(const FString& EventName,
 	BoundEvent.ThreadOption = CallbackThread;
 	EventFunctionMap.Add(EventName, BoundEvent);
 
-	OnRawEvent(EventName, [&, CallbackFunction](const FString& Event, const sio::message::ptr& RawMessage) {
+	OnRawEvent(EventName, [CallbackFunction](const FString& Event, const sio::message::ptr& RawMessage) {
 		CallbackFunction(Event, USIOMessageConvert::ToJsonValue(RawMessage));
 	}, Namespace, CallbackThread);
 }
@@ -355,7 +459,7 @@ void FSocketIONative::OnRawEvent(const FString& EventName,
 		PrivateClient->socket(USIOMessageConvert::StdString(Namespace))->on(
 			USIOMessageConvert::StdString(EventName),
 			sio::socket::event_listener_aux(
-			[&, SafeFunction, bCallbackThisEventOnGameThread](std::string const& name, sio::message::ptr const& data, bool isAck, sio::message::list &ack_resp)
+			[SafeFunction, bCallbackThisEventOnGameThread](std::string const& name, sio::message::ptr const& data, bool isAck, sio::message::list &ack_resp)
 			{
 				if (SafeFunction != nullptr)
 				{
@@ -363,7 +467,7 @@ void FSocketIONative::OnRawEvent(const FString& EventName,
 
 					if (bCallbackThisEventOnGameThread)
 					{
-						FCULambdaRunnable::RunShortLambdaOnGameThread([&, SafeFunction, SafeName, data]
+						FCULambdaRunnable::RunShortLambdaOnGameThread([SafeFunction, SafeName, data]
 							{
 								SafeFunction(SafeName, data);
 							});
@@ -377,28 +481,122 @@ void FSocketIONative::OnRawEvent(const FString& EventName,
 	}
 }
 
+void FSocketIONative::OnError(TFunction< void(const FString&)> CallbackFunction,
+	const FString& Namespace /*= FString(TEXT("/"))*/,
+	ESIOThreadOverrideOption CallbackThread /*= USE_DEFAULT*/)
+{
+	//Keep track of all the bound native JsonValue functions
+	OnErrorCallback = CallbackFunction;
+
+	OnRawError([CallbackFunction, Namespace](const sio::message::ptr& ErrorRaw) {
+		//Connect errors arrive as {message: "...", data?: any} (JS err.message/err.data), other errors may be plain strings or arbitrary json
+		FString Error;
+		if (ErrorRaw && ErrorRaw->get_flag() == sio::message::flag_string)
+		{
+			Error = USIOMessageConvert::FStringFromStd(ErrorRaw->get_string());
+		}
+		else if (ErrorRaw && ErrorRaw->get_flag() == sio::message::flag_object && ErrorRaw->get_map().count("message") &&
+			ErrorRaw->get_map().at("message")->get_flag() == sio::message::flag_string)
+		{
+			const auto& ErrorMap = ErrorRaw->get_map();
+			Error = USIOMessageConvert::FStringFromStd(ErrorMap.at("message")->get_string());
+
+			auto DataIt = ErrorMap.find("data");
+			if (DataIt != ErrorMap.end() && DataIt->second && DataIt->second->get_flag() != sio::message::flag_null)
+			{
+				Error += FString::Printf(TEXT(" (data: %s)"), *USIOJConvert::ToJsonString(USIOMessageConvert::ToJsonValue(DataIt->second)));
+			}
+		}
+		else
+		{
+			Error = USIOJConvert::ToJsonString(USIOMessageConvert::ToJsonValue(ErrorRaw));
+		}
+		UE_LOG(SocketIO, Warning, TEXT("SocketIO error on namespace %s: %s"), *Namespace, *Error);
+		CallbackFunction(Error);
+		}, Namespace, CallbackThread);
+}
+
+void FSocketIONative::OnRawError(TFunction< void(const sio::message::ptr&)> CallbackFunction,
+	const FString& Namespace /*= FString(TEXT("/"))*/,
+	ESIOThreadOverrideOption CallbackThread /*= USE_DEFAULT*/)
+{
+	if (CallbackFunction == nullptr)
+	{
+		PrivateClient->socket(USIOMessageConvert::StdString(Namespace))->off_error();
+	}
+	else
+	{
+		//determine thread override option
+		bool bCallbackThisEventOnGameThread = bCallbackOnGameThread;
+		switch (CallbackThread)
+		{
+		case USE_DEFAULT:
+			break;
+		case USE_GAME_THREAD:
+			bCallbackThisEventOnGameThread = true;
+			break;
+		case USE_NETWORK_THREAD:
+			bCallbackThisEventOnGameThread = false;
+			break;
+		default:
+			break;
+		}
+
+		const TFunction< void(const sio::message::ptr&)> SafeFunction = CallbackFunction;	//copy the function so it remains in context
+
+		PrivateClient->socket(USIOMessageConvert::StdString(Namespace))->on_error(
+			sio::socket::error_listener(
+				[SafeFunction, bCallbackThisEventOnGameThread](sio::message::ptr const& error)
+				{
+					if (SafeFunction != nullptr)
+					{
+						if (bCallbackThisEventOnGameThread)
+						{
+							FCULambdaRunnable::RunShortLambdaOnGameThread([SafeFunction, error]
+								{
+									SafeFunction(error);
+								});
+						}
+						else
+						{
+							SafeFunction(error);
+						}
+					}
+				}));
+	}
+}
+
 void FSocketIONative::OnRawBinaryEvent(const FString& EventName, TFunction< void(const FString&, const TArray<uint8>&)> CallbackFunction, const FString& Namespace /*= FString(TEXT("/"))*/)
 {
 	const TFunction< void(const FString&, const TArray<uint8>&)> SafeFunction = CallbackFunction;	//copy the function so it remains in context
 
+	//Weak self: listener runs on the network thread, we may have been released
+	TWeakPtr<FSocketIONative> WeakSelf = AsShared();
+
 	PrivateClient->socket(USIOMessageConvert::StdString(Namespace))->on(
 		USIOMessageConvert::StdString(EventName),
 		sio::socket::event_listener_aux(
-			[&, SafeFunction](std::string const& name, sio::message::ptr const& data, bool isAck, sio::message::list &ack_resp)
+			[WeakSelf, SafeFunction](std::string const& name, sio::message::ptr const& data, bool isAck, sio::message::list &ack_resp)
 	{
+		TSharedPtr<FSocketIONative> Self = WeakSelf.Pin();
+		if (!Self.IsValid())
+		{
+			return;
+		}
+
 		const FString SafeName = USIOMessageConvert::FStringFromStd(name);
 
 		//Construct raw buffer
-		if (data->get_flag() == sio::message::flag_binary)
+		if (data && data->get_flag() == sio::message::flag_binary)
 		{
 			TArray<uint8> Buffer;
 			int32 BufferSize = data->get_binary()->size();
 			auto MessageBuffer = data->get_binary();
 			Buffer.Append((uint8*)(MessageBuffer->data()), BufferSize);
 
-			if (bCallbackOnGameThread)
+			if (Self->bCallbackOnGameThread)
 			{
-				FCULambdaRunnable::RunShortLambdaOnGameThread([&, SafeFunction, SafeName, Buffer]
+				FCULambdaRunnable::RunShortLambdaOnGameThread([SafeFunction, SafeName, Buffer]
 				{
 					SafeFunction(SafeName, Buffer);
 				});
@@ -428,184 +626,278 @@ void FSocketIONative::ClearInternalCallbacks()
 
 void FSocketIONative::SetupInternalCallbacks()
 {
-	PrivateClient->set_open_listener(sio::client::con_listener([&]() 
+	//Listeners run on the network thread, each pins a weak self before touching members.
+	//Not yet owned by a shared ptr during construction; NewValidNativePointer() re-runs this after.
+	if (!DoesSharedInstanceExist())
+	{
+		return;
+	}
+
+	TWeakPtr<FSocketIONative> WeakSelf = AsShared();
+
+	PrivateClient->set_open_listener(sio::client::con_listener([]()
 	{
 		//too early to get session id here so we defer the connection event until we connect to a namespace
 	}));
 
-	PrivateClient->set_close_listener(sio::client::close_listener([&](sio::client::close_reason const& reason)
+	PrivateClient->set_close_listener(sio::client::close_listener([WeakSelf](sio::client::close_reason const& reason)
 	{
-		bIsConnected = false;
-
-		ESIOConnectionCloseReason DisconnectReason = (ESIOConnectionCloseReason)reason;
-		FString DisconnectReasonString = UEnum::GetValueAsString<ESIOConnectionCloseReason>(DisconnectReason);
-		if (VerboseLog)
+		TSharedPtr<FSocketIONative> Self = WeakSelf.Pin();
+		if (!Self.IsValid())
 		{
-			UE_LOG(SocketIO, Log, TEXT("SocketIO Disconnected %s reason: %s"), *SessionId, *DisconnectReasonString);
+			return;
 		}
-		LastSessionId = SessionId;
-		SessionId = TEXT("Invalid");
 
-		if (OnDisconnectedCallback)
+		Self->bIsConnected = false;
+
+		const ESIOConnectionCloseReason DisconnectReason = static_cast<ESIOConnectionCloseReason>(reason);
+		//UE 5.8: StaticEnum<>() is deleted for this namespaced UENUM, so map the close
+		//reason to a string directly for the diagnostic log below.
+		FString DisconnectReasonString = (DisconnectReason == CLOSE_REASON_NORMAL) ? TEXT("CLOSE_REASON_NORMAL") : TEXT("CLOSE_REASON_DROP");
+		if (Self->VerboseLog)
 		{
-			if (bCallbackOnGameThread)
+			UE_LOG(SocketIO, Log, TEXT("SocketIO Disconnected %s reason: %s"), *Self->SessionId, *DisconnectReasonString);
+		}
+		Self->LastSessionId = Self->SessionId;
+		Self->SessionId = TEXT("Invalid");
+
+		if (Self->OnDisconnectedCallback)
+		{
+			if (Self->bCallbackOnGameThread)
 			{
-				FCULambdaRunnable::RunShortLambdaOnGameThread([&, DisconnectReason]
+				FCULambdaRunnable::RunShortLambdaOnGameThread([WeakSelf, DisconnectReason]
 				{
-					if (OnDisconnectedCallback)
+					if (TSharedPtr<FSocketIONative> HopSelf = WeakSelf.Pin())
 					{
-						OnDisconnectedCallback(DisconnectReason);
+						if (HopSelf->OnDisconnectedCallback)
+						{
+							HopSelf->OnDisconnectedCallback(DisconnectReason);
+						}
 					}
 				});
 			}
 			else
 			{
-				OnDisconnectedCallback(DisconnectReason);
+				Self->OnDisconnectedCallback(DisconnectReason);
 			}
 		}
 	}));
 
-	PrivateClient->set_socket_open_listener(sio::client::socket_listener([&](std::string const& nsp)
+	PrivateClient->set_socket_open_listener(sio::client::socket_listener([WeakSelf](std::string const& nsp)
 	{
-		//Special case, we have a latent connection after already having been disconnected
-		if (!PrivateClient.IsValid())
+		TSharedPtr<FSocketIONative> Self = WeakSelf.Pin();
+		if (!Self.IsValid())
 		{
 			return;
 		}
-		if (!bIsConnected)
-		{
-			bIsConnected = true;
-			SessionId = USIOMessageConvert::FStringFromStd(PrivateClient->get_sessionid());
-			SocketId = USIOMessageConvert::FStringFromStd(PrivateClient->socket(nsp)->get_socket_id());
 
-			if (VerboseLog)
+		//Special case, we have a latent connection after already having been disconnected
+		if (!Self->PrivateClient.IsValid())
+		{
+			return;
+		}
+		if (!Self->bIsConnected)
+		{
+			++Self->ConnectionNumber;
+			Self->bIsConnected = true;
+			Self->SessionId = USIOMessageConvert::FStringFromStd(Self->PrivateClient->get_sessionid());
+			Self->SocketId = USIOMessageConvert::FStringFromStd(Self->PrivateClient->socket(nsp)->get_socket_id());
+
+			if (Self->VerboseLog)
 			{
-				UE_LOG(SocketIO, Log, TEXT("SocketIO Connected with session: %s"), *SessionId);
+				UE_LOG(SocketIO, Log, TEXT("SocketIO Connected with session: %s"), *Self->SessionId);
 			}
-			if (OnConnectedCallback)
+			if (Self->OnConnectedCallback)
 			{
-				if (bCallbackOnGameThread)
+				if (Self->bCallbackOnGameThread)
 				{
-					FCULambdaRunnable::RunShortLambdaOnGameThread([&]
+					FCULambdaRunnable::RunShortLambdaOnGameThread([WeakSelf]
 					{
-						if (OnConnectedCallback)
+						if (TSharedPtr<FSocketIONative> HopSelf = WeakSelf.Pin())
 						{
-							OnConnectedCallback(SocketId, SessionId);
+							if (HopSelf->OnConnectedCallback)
+							{
+								HopSelf->OnConnectedCallback(HopSelf->SocketId, HopSelf->SessionId);
+							}
 						}
 					});
 				}
 				else
 				{
-					OnConnectedCallback(SocketId, SessionId);
+					Self->OnConnectedCallback(Self->SocketId, Self->SessionId);
 				}
 			}
 		}
 
 		const FString Namespace = USIOMessageConvert::FStringFromStd(nsp);
 
-		if (VerboseLog)
+		if (Self->VerboseLog)
 		{
-			UE_LOG(SocketIO, Log, TEXT("SocketIO %s connected to namespace: %s"), *SessionId, *Namespace);
+			UE_LOG(SocketIO, Log, TEXT("SocketIO %s connected to namespace: %s"), *Self->SessionId, *Namespace);
 		}
-		if (OnNamespaceConnectedCallback)
+		if (Self->OnNamespaceConnectedCallback)
 		{
-			if (bCallbackOnGameThread)
+			if (Self->bCallbackOnGameThread)
 			{
-				FCULambdaRunnable::RunShortLambdaOnGameThread([&, Namespace]
+				FCULambdaRunnable::RunShortLambdaOnGameThread([WeakSelf, Namespace]
 				{
-					if (OnNamespaceConnectedCallback)
+					if (TSharedPtr<FSocketIONative> HopSelf = WeakSelf.Pin())
 					{
-						OnNamespaceConnectedCallback(Namespace);
+						if (HopSelf->OnNamespaceConnectedCallback)
+						{
+							HopSelf->OnNamespaceConnectedCallback(Namespace);
+						}
 					}
 				});
 			}
 			else
 			{
-				OnNamespaceConnectedCallback(Namespace);
+				Self->OnNamespaceConnectedCallback(Namespace);
 			}
 		}
 	}));
 
-	PrivateClient->set_socket_close_listener(sio::client::socket_listener([&](std::string const& nsp)
+	PrivateClient->set_socket_close_listener(sio::client::socket_listener([WeakSelf](std::string const& nsp)
 	{
+		TSharedPtr<FSocketIONative> Self = WeakSelf.Pin();
+		if (!Self.IsValid())
+		{
+			return;
+		}
+
 		const FString Namespace = USIOMessageConvert::FStringFromStd(nsp);
-		FString NamespaceSession = SessionId;
+		FString NamespaceSession = Self->SessionId;
 		if (NamespaceSession.Equals(TEXT("Invalid")))
 		{
-			NamespaceSession = LastSessionId;
+			NamespaceSession = Self->LastSessionId;
 		}
-		if (VerboseLog)
+		if (Self->VerboseLog)
 		{
 			UE_LOG(SocketIO, Log, TEXT("SocketIO %s disconnected from namespace: %s"), *NamespaceSession, *Namespace);
 		}
-		if (OnNamespaceDisconnectedCallback)
+		if (Self->OnNamespaceDisconnectedCallback)
 		{
-			if (bCallbackOnGameThread)
+			if (Self->bCallbackOnGameThread)
 			{
-				FCULambdaRunnable::RunShortLambdaOnGameThread([&, Namespace]
+				FCULambdaRunnable::RunShortLambdaOnGameThread([WeakSelf, Namespace]
 				{
-					if (OnNamespaceDisconnectedCallback)
+					if (TSharedPtr<FSocketIONative> HopSelf = WeakSelf.Pin())
 					{
-						OnNamespaceDisconnectedCallback(Namespace);
+						if (HopSelf->OnNamespaceDisconnectedCallback)
+						{
+							HopSelf->OnNamespaceDisconnectedCallback(Namespace);
+						}
 					}
 				});
 			}
 			else
 			{
-				OnNamespaceDisconnectedCallback(Namespace);
+				Self->OnNamespaceDisconnectedCallback(Namespace);
 			}
 		}
 	}));
 
-	PrivateClient->set_fail_listener(sio::client::con_listener([&]()
+	PrivateClient->set_fail_listener(sio::client::con_listener([WeakSelf]()
 	{
-		if (VerboseLog)
+		TSharedPtr<FSocketIONative> Self = WeakSelf.Pin();
+		if (!Self.IsValid())
+		{
+			return;
+		}
+
+		if (Self->VerboseLog)
 		{
 			UE_LOG(SocketIO, Log, TEXT("SocketIO failed to connect."));
 		}
-		if (OnFailCallback)
+		if (Self->OnFailCallback)
 		{
-			if (bCallbackOnGameThread)
+			if (Self->bCallbackOnGameThread)
 			{
-				FCULambdaRunnable::RunShortLambdaOnGameThread([&]
+				FCULambdaRunnable::RunShortLambdaOnGameThread([WeakSelf]
 				{
-					if (OnFailCallback)
+					if (TSharedPtr<FSocketIONative> HopSelf = WeakSelf.Pin())
 					{
-						OnFailCallback();
+						if (HopSelf->OnFailCallback)
+						{
+							HopSelf->OnFailCallback();
+						}
 					}
 				});
 			}
 			else
 			{
-				OnFailCallback();
+				Self->OnFailCallback();
 			}
 		}
 	}));
 
-	PrivateClient->set_reconnect_listener(sio::client::reconnect_listener([&](unsigned num, unsigned delay)
+	//Runs before the reconnect/fail listener of the same attempt
+	PrivateClient->set_tls_error_listener(sio::client::tls_error_listener([WeakSelf](std::string const& Reason)
 	{
-		bIsConnected = false;
-
-		if (VerboseLog)
+		TSharedPtr<FSocketIONative> Self = WeakSelf.Pin();
+		if (!Self.IsValid())
 		{
-			FString URL = USIOMessageConvert::FStringFromStd(PrivateClient->get_url());
-			UE_LOG(SocketIO, Log, TEXT("SocketIO (SessionID: %s, URL: %s) appears to have lost connection, reconnecting attempt %d with delay %d"), *SessionId, *URL, num, delay);
+			return;
 		}
-		if (OnReconnectionCallback)
+
+		const FString Error = FString::Printf(TEXT("TLS certificate verification failed: %s"), *USIOMessageConvert::FStringFromStd(Reason));
+		UE_LOG(SocketIO, Warning, TEXT("%s"), *Error);
+
+		if (Self->OnErrorCallback)
 		{
-			if (bCallbackOnGameThread)
+			if (Self->bCallbackOnGameThread)
 			{
-				FCULambdaRunnable::RunShortLambdaOnGameThread([&, num, delay]
+				FCULambdaRunnable::RunShortLambdaOnGameThread([WeakSelf, Error]
 				{
-					if (OnReconnectionCallback)
+					if (TSharedPtr<FSocketIONative> HopSelf = WeakSelf.Pin())
 					{
-						OnReconnectionCallback(num, delay);
+						if (HopSelf->OnErrorCallback)
+						{
+							HopSelf->OnErrorCallback(Error);
+						}
 					}
 				});
 			}
 			else
 			{
-				OnReconnectionCallback(num, delay);
+				Self->OnErrorCallback(Error);
+			}
+		}
+	}));
+
+	PrivateClient->set_reconnect_listener(sio::client::reconnect_listener([WeakSelf](unsigned num, unsigned delay)
+	{
+		TSharedPtr<FSocketIONative> Self = WeakSelf.Pin();
+		if (!Self.IsValid())
+		{
+			return;
+		}
+
+		Self->bIsConnected = false;
+
+		if (Self->VerboseLog)
+		{
+			const FString URL = USIOMessageConvert::FStringFromStd(Self->PrivateClient->get_url());
+			UE_LOG(SocketIO, Log, TEXT("SocketIO (SessionID: %s, URL: %s) appears to have lost connection, reconnecting attempt %d with delay %d"), *Self->SessionId, *URL, num, delay);
+		}
+		if (Self->OnReconnectionCallback)
+		{
+			if (Self->bCallbackOnGameThread)
+			{
+				FCULambdaRunnable::RunShortLambdaOnGameThread([WeakSelf, num, delay]
+				{
+					if (TSharedPtr<FSocketIONative> HopSelf = WeakSelf.Pin())
+					{
+						if (HopSelf->OnReconnectionCallback)
+						{
+							HopSelf->OnReconnectionCallback(num, delay);
+						}
+					}
+				});
+			}
+			else
+			{
+				Self->OnReconnectionCallback(num, delay);
 			}
 		}
 	}));
@@ -620,7 +912,7 @@ void FSocketIONative::RebindCurrentEventMap()
 		const FString& EventName = EventPair.Key;
 		const FSIOBoundEvent EventBind = EventPair.Value;
 
-		OnRawEvent(EventName, [&, EventBind](const FString& Event, const sio::message::ptr& RawMessage) {
+		OnRawEvent(EventName, [EventBind](const FString& Event, const sio::message::ptr& RawMessage) {
 			EventBind.Function(Event, USIOMessageConvert::ToJsonValue(RawMessage));
 		}, EventBind.Namespace, EventBind.ThreadOption);
 	}

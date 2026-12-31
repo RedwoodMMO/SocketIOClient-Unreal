@@ -48,7 +48,7 @@ void UCUFileSubsystem::SplitFullPath(const FString& InFullPath, FString& OutDire
 	if (!bDidSplit)
 	{
 		//search by backslash
-		InFullPath.Split(TEXT("\\\\"), &OutDirectory, &OutFileName, ESearchCase::CaseSensitive, ESearchDir::FromEnd);
+		InFullPath.Split(TEXT("\\"), &OutDirectory, &OutFileName, ESearchCase::CaseSensitive, ESearchDir::FromEnd);
 	}
 }
 

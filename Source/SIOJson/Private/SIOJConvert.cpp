@@ -12,14 +12,17 @@
 #include "JsonObjectConverter.h"
 #include "UObject/PropertyPortFlags.h"
 #include "Misc/Base64.h"
+#include "Serialization/MemoryWriter.h"
+#include "Runtime/Launch/Resources/Version.h"
 
 typedef TJsonWriterFactory< TCHAR, TCondensedJsonPrintPolicy<TCHAR> > FCondensedJsonStringWriterFactory;
 typedef TJsonWriter< TCHAR, TCondensedJsonPrintPolicy<TCHAR> > FCondensedJsonStringWriter;
 
-#if ENGINE_MAJOR_VERSION < 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 8)
-	#define FJSONOBJECT_FSTRING 1
+//FProperty::GetElementSize() replaced direct ElementSize access in UE 5.5
+#if ENGINE_MAJOR_VERSION < 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 5)
+	#define SIOJ_PROPERTY_ELEMENT_SIZE(Prop) ((Prop)->ElementSize)
 #else
-	#define FJSONOBJECT_FSTRING 0
+	#define SIOJ_PROPERTY_ELEMENT_SIZE(Prop) ((Prop)->GetElementSize())
 #endif
 
 //The one key that will break
@@ -29,13 +32,32 @@ namespace
 {
 	FJsonObjectConverter::CustomExportCallback EnumOverrideExportCallback;
 
+#if ENGINE_MAJOR_VERSION < 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 8)
+	//Before UE 5.8, FJsonObject keys are already FString (and FJsonObject::FStringType
+	//doesn't exist), so pass the map through without copying.
+	const TMap<FString, TSharedPtr<FJsonValue>>& ToFStringKeyedMap(const TMap<FString, TSharedPtr<FJsonValue>>& In)
+	{
+		return In;
+	}
+#else
+	//UE 5.8: FJsonObject stores keys as UE::FSharedString (FJsonObject::FStringType)
+	//instead of FString. Convert to an FString-keyed map so the partial converter copy
+	//below can keep its FString interface unchanged.
+	TMap<FString, TSharedPtr<FJsonValue>> ToFStringKeyedMap(const TMap<FJsonObject::FStringType, TSharedPtr<FJsonValue>>& In)
+	{
+		TMap<FString, TSharedPtr<FJsonValue>> Out;
+		Out.Reserve(In.Num());
+		for (const auto& Pair : In)
+		{
+			Out.Add(FString(*Pair.Key), Pair.Value);
+		}
+		return Out;
+	}
+#endif
+
 	//Begin partial copy of FJsonObjectConverter for BP enum workaround
 	bool JsonValueToFPropertyWithContainer(const TSharedPtr<FJsonValue>& JsonValue, FProperty* Property, void* OutValue, const UStruct* ContainerStruct, void* Container, int64 CheckFlags, int64 SkipFlags);
-#if FJSONOBJECT_FSTRING
 	bool JsonAttributesToUStructWithContainer(const TMap< FString, TSharedPtr<FJsonValue> >& JsonAttributes, const UStruct* StructDefinition, void* OutStruct, const UStruct* ContainerStruct, void* Container, int64 CheckFlags, int64 SkipFlags);
-#else
-	bool JsonAttributesToUStructWithContainer(const TMap< FJsonObject::FStringType, TSharedPtr<FJsonValue> >& JsonAttributes, const UStruct* StructDefinition, void* OutStruct, const UStruct* ContainerStruct, void* Container, int64 CheckFlags, int64 SkipFlags);
-#endif
 
 	/** Convert JSON to property, assuming either the property is not an array or the value is an individual array element */
 	bool ConvertScalarJsonValueToFPropertyWithContainer(const TSharedPtr<FJsonValue>& JsonValue, FProperty* Property, void* OutValue, const UStruct* ContainerStruct, void* Container, int64 CheckFlags, int64 SkipFlags)
@@ -273,7 +295,7 @@ namespace
 			{
 				TSharedPtr<FJsonObject> Obj = JsonValue->AsObject();
 				check(Obj.IsValid()); // should not fail if Type == EJson::Object
-				if (!JsonAttributesToUStructWithContainer(Obj->Values, StructProperty->Struct, OutValue, ContainerStruct, Container, CheckFlags & (~CPF_ParmFlags), SkipFlags))
+				if (!JsonAttributesToUStructWithContainer(ToFStringKeyedMap(Obj->Values), StructProperty->Struct, OutValue, ContainerStruct, Container, CheckFlags & (~CPF_ParmFlags), SkipFlags))
 				{
 					UE_LOG(LogJson, Error, TEXT("BPEnumWA-JsonValueToUProperty - FJsonObjectConverter::JsonObjectToUStruct failed for property %s"), *Property->GetNameCPP());
 					return false;
@@ -364,14 +386,14 @@ namespace
 				}
 
 				UClass* PropertyClass = ObjectProperty->PropertyClass;
-				UObject* createdObj = StaticAllocateObject(PropertyClass, Outer, NAME_None, EObjectFlags::RF_NoFlags, EInternalObjectFlags::None, false);
-				(*PropertyClass->ClassConstructor)(FObjectInitializer(createdObj, PropertyClass->ClassDefaultObject, EObjectInitializerOptions::None));
+				UObject* CreatedObj = StaticAllocateObject(PropertyClass, Outer, NAME_None, EObjectFlags::RF_NoFlags, EInternalObjectFlags::None, false);
+				(*PropertyClass->ClassConstructor)(FObjectInitializer(CreatedObj, PropertyClass->GetDefaultObject(), EObjectInitializerOptions::None));
 
-				ObjectProperty->SetObjectPropertyValue(OutValue, createdObj);
+				ObjectProperty->SetObjectPropertyValue(OutValue, CreatedObj);
 
 				TSharedPtr<FJsonObject> Obj = JsonValue->AsObject();
 				check(Obj.IsValid()); // should not fail if Type == EJson::Object
-				if (!JsonAttributesToUStructWithContainer(Obj->Values, ObjectProperty->PropertyClass, createdObj, ObjectProperty->PropertyClass, createdObj, CheckFlags & (~CPF_ParmFlags), SkipFlags))
+				if (!JsonAttributesToUStructWithContainer(ToFStringKeyedMap(Obj->Values), ObjectProperty->PropertyClass, CreatedObj, ObjectProperty->PropertyClass, CreatedObj, CheckFlags & (~CPF_ParmFlags), SkipFlags))
 				{
 					UE_LOG(LogJson, Error, TEXT("BPEnumWA-JsonValueToUProperty - FJsonObjectConverter::JsonObjectToUStruct failed for property %s"), *Property->GetNameCPP());
 					return false;
@@ -417,8 +439,9 @@ namespace
 			if (bArrayOrSetProperty)
 			{
 				//Begin custom workaround - support string -> binary array conversion
+				//Null for a TSet, which falls through to the error below
 				FArrayProperty* ArrayProperty = CastField<FArrayProperty>(Property);
-				if (ArrayProperty->Inner->IsA<FByteProperty>())
+				if (ArrayProperty && ArrayProperty->Inner->IsA<FByteProperty>())
 				{
 					//Did we get a direct binary?
 					TArray<uint8> ByteArray;
@@ -447,7 +470,7 @@ namespace
 					FGenericPlatformMemory::Memcpy(ArrayHelper.GetRawPtr(), ByteArray.GetData(), ByteArray.Num());
 					return true;
 				}
-				//End custom workaround
+				//End custom workaround 
 				UE_LOG(LogJson, Error, TEXT("BPEnumWA-JsonValueToUProperty - Attempted to import TArray from non-array JSON key"));
 				return false;
 			}
@@ -478,7 +501,7 @@ namespace
 		int ItemsToRead = FMath::Clamp(ArrayValue.Num(), 0, Property->ArrayDim);
 		for (int Index = 0; Index != ItemsToRead; ++Index)
 		{
-			if (!ConvertScalarJsonValueToFPropertyWithContainer(ArrayValue[Index], Property, (char*)OutValue + Index * Property->ElementSize, ContainerStruct, Container, CheckFlags, SkipFlags))
+			if (!ConvertScalarJsonValueToFPropertyWithContainer(ArrayValue[Index], Property, (char*)OutValue + Index * SIOJ_PROPERTY_ELEMENT_SIZE(Property), ContainerStruct, Container, CheckFlags, SkipFlags))
 			{
 				return false;
 			}
@@ -486,18 +509,19 @@ namespace
 		return true;
 	}
 
-#if FJSONOBJECT_FSTRING
 	bool JsonAttributesToUStructWithContainer(const TMap< FString, TSharedPtr<FJsonValue> >& JsonAttributes, const UStruct* StructDefinition, void* OutStruct, const UStruct* ContainerStruct, void* Container, int64 CheckFlags, int64 SkipFlags)
-#else
-	bool JsonAttributesToUStructWithContainer(const TMap< FJsonObject::FStringType, TSharedPtr<FJsonValue> >& JsonAttributes, const UStruct* StructDefinition, void* OutStruct, const UStruct* ContainerStruct, void* Container, int64 CheckFlags, int64 SkipFlags)
-#endif
 	{
 		if (StructDefinition == FJsonObjectWrapper::StaticStruct())
 		{
 			// Just copy it into the object
 			FJsonObjectWrapper* ProxyObject = (FJsonObjectWrapper *)OutStruct;
 			ProxyObject->JsonObject = MakeShared<FJsonObject>();
-			ProxyObject->JsonObject->Values = JsonAttributes;
+			//UE 5.8: assign via SetField so FString keys are interned into the
+			//object's shared-string set (Values is keyed by UE::FSharedString).
+			for (const auto& Pair : JsonAttributes)
+			{
+				ProxyObject->JsonObject->SetField(Pair.Key, Pair.Value);
+			}
 			return true;
 		}
 
@@ -523,8 +547,7 @@ namespace
 			}
 
 			// find a json value matching this property name
-			// Deref to const TCHAR* so lookup works for FString and UE::FSharedString keys.
-			const TSharedPtr<FJsonValue>* JsonValue = JsonAttributes.Find(*Property->GetName());
+			const TSharedPtr<FJsonValue>* JsonValue = JsonAttributes.Find(Property->GetName());
 			if (!JsonValue)
 			{
 				// we allow values to not be found since this mirrors the typical UObject mantra that all the fields are optional when deserializing
@@ -557,7 +580,7 @@ namespace
 	public:
 		static bool JsonObjectToUStruct(const TSharedRef<FJsonObject>& JsonObject, const UStruct* StructDefinition, void* OutStruct, int64 CheckFlags, int64 SkipFlags)
 		{
-			return JsonAttributesToUStructWithContainer(JsonObject->Values, StructDefinition, OutStruct, StructDefinition, OutStruct, CheckFlags, SkipFlags);
+			return JsonAttributesToUStructWithContainer(ToFStringKeyedMap(JsonObject->Values), StructDefinition, OutStruct, StructDefinition, OutStruct, CheckFlags, SkipFlags);
 		}
 	};
 }
@@ -642,10 +665,6 @@ USIOJsonValue* USIOJConvert::ToSIOJsonValue(const TArray<TSharedPtr<FJsonValue>>
 	return ResultValue;
 }
 
-#if PLATFORM_WINDOWS
-#pragma endregion ToJsonValue
-#endif
-
 TSharedPtr<FJsonValue> USIOJConvert::JsonStringToJsonValue(const FString& JsonString)
 {
 	//Null
@@ -721,10 +740,6 @@ TSharedPtr<FJsonValue> USIOJConvert::ToJsonValue(const TArray<TSharedPtr<FJsonVa
 {
 	return MakeShareable(new FJsonValueArray(ArrayValue));
 }
-
-#if PLATFORM_WINDOWS
-#pragma endregion ToJsonValue
-#endif
 
 TArray<TSharedPtr<FJsonValue>> USIOJConvert::JsonStringToJsonArray(const FString& JsonString)
 {
@@ -849,37 +864,52 @@ bool USIOJConvert::JsonObjectToUStruct(TSharedPtr<FJsonObject> JsonObject, UStru
 bool USIOJConvert::JsonFileToUStruct(const FString& FilePath, UStruct* Struct, void* StructPtr, bool IsBlueprintStruct /*= false*/)
 {
 	//Read bytes from file
-	TArray<uint8> OutBytes;
-	if (!FFileHelper::LoadFileToArray(OutBytes, *FilePath))
+	TArray<uint8> ReadBytes;
+	if (!FFileHelper::LoadFileToArray(ReadBytes, *FilePath))
 	{
 		return false;
 	}
 
-	//Convert to json string
-	FString JsonString;
-	FFileHelper::BufferToString(JsonString, OutBytes.GetData(), OutBytes.Num());
-
-	//Read into struct
-	return JsonObjectToUStruct(ToJsonObject(JsonString), Struct, StructPtr, IsBlueprintStruct);
+	return BytesToStruct(ReadBytes, Struct, StructPtr, IsBlueprintStruct);
 }
 
-
 bool USIOJConvert::ToJsonFile(const FString& FilePath, UStruct* Struct, void* StructPtr, bool IsBlueprintStruct /*= false*/)
+{
+	TArray<uint8> Bytes;
+	StructToBytes(Struct, StructPtr, Bytes, IsBlueprintStruct);
+
+	//flush to disk
+	return FFileHelper::SaveArrayToFile(Bytes, *FilePath);
+}
+
+bool USIOJConvert::StructToBytes(UStruct* Struct, void* StructPtr, TArray<uint8>& OutBytes, bool IsBlueprintStruct)
 {
 	//Get json object with trimmed values
 	TSharedPtr<FJsonObject> JsonObject = ToJsonObject(Struct, StructPtr, IsBlueprintStruct);
 	TSharedPtr<FJsonValue> TrimmedValue = MakeShareable(new FJsonValueObject(JsonObject));
-	TrimValueKeyNames(TrimmedValue);
+
+	if (IsBlueprintStruct)
+	{
+		TrimValueKeyNames(TrimmedValue);
+	}
 
 	//Convert to string
 	FString JsonString = ToJsonString(TrimmedValue);
 	FTCHARToUTF8 Utf8String(*JsonString);
 
-	TArray<uint8> Bytes;
-	Bytes.Append((uint8*)Utf8String.Get(), Utf8String.Length());
+	OutBytes.Append((uint8*)Utf8String.Get(), Utf8String.Length());
 
-	//flush to disk
-	return FFileHelper::SaveArrayToFile(Bytes, *FilePath);
+	return true;
+}
+
+bool USIOJConvert::BytesToStruct(const TArray<uint8>& InBytes, UStruct* Struct, void* StructPtr, bool IsBlueprintStruct)
+{
+	//Convert to json string
+	FString JsonString;
+	FFileHelper::BufferToString(JsonString, InBytes.GetData(), InBytes.Num());
+
+	//Read into struct
+	return JsonObjectToUStruct(ToJsonObject(JsonString), Struct, StructPtr, IsBlueprintStruct);
 }
 
 void USIOJConvert::TrimValueKeyNames(const TSharedPtr<FJsonValue>& JsonValue)
@@ -900,7 +930,7 @@ void USIOJConvert::TrimValueKeyNames(const TSharedPtr<FJsonValue>& JsonValue)
 		auto JsonObject = JsonValue->AsObject();
 		for (auto Pair : JsonObject->Values)
 		{
-			const FString Key = *Pair.Key;
+			const FString Key(*Pair.Key);
 			FString TrimmedKey;
 
 			bool DidNeedTrimming = TrimKey(Key, TrimmedKey);
@@ -1055,14 +1085,9 @@ void USIOJConvert::ReplaceJsonValueNamesWithMap(TSharedPtr<FJsonValue>& JsonValu
 		auto SubMap = KeyMap->SubMap;
 		auto AllValues = Object->Values;
 
-		FString PreviewPreValue = USIOJConvert::ToJsonString(Object);
-		//UE_LOG(LogTemp, Log, TEXT("Rep::PreObject: <%s>"), *PreviewPreValue);
-
 		for (auto Pair : AllValues)
 		{
-			// SubMap is keyed by FString; deref of the JSON key works whether it
-			// is stored as FString or UE::FSharedString (5.8 FStringView keys).
-			const FString Key = *Pair.Key;
+			const FString Key(*Pair.Key);
 			if (SubMap.Contains(TMAP_STRING))
 			{
 				FString TMapString = FString(TMAP_STRING);
@@ -1085,9 +1110,6 @@ void USIOJConvert::ReplaceJsonValueNamesWithMap(TSharedPtr<FJsonValue>& JsonValu
 				}
 			}
 		}
-
-		FString PreviewPostValue = USIOJConvert::ToJsonString(Object);
-		//UE_LOG(LogTemp, Log, TEXT("Rep::PostObject: <%s>"), *PreviewPostValue);
 	}
 	else if (JsonValue->Type == EJson::Array)
 	{
@@ -1098,4 +1120,16 @@ void USIOJConvert::ReplaceJsonValueNamesWithMap(TSharedPtr<FJsonValue>& JsonValu
 			ReplaceJsonValueNamesWithMap(Item, KeyMap);
 		}
 	}
+}
+
+FString USIOJConvert::JsonObjectToString(TSharedPtr<FJsonObject> Object)
+{
+	FString JsonString;
+	auto JsonWriter = TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&JsonString);
+	bool bSerialized = FJsonSerializer::Serialize(Object.ToSharedRef(), JsonWriter);
+	if (!bSerialized)
+	{
+		UE_LOG(LogTemp, Error, TEXT("Failed to stringify JSON object."));
+	}
+	return JsonString;
 }

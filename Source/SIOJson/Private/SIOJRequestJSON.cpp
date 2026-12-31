@@ -8,6 +8,8 @@
 #include "SIOJLibrary.h"
 #include "SIOJsonValue.h"
 #include "SIOJsonObject.h"
+#include "Engine/Engine.h"
+#include "Serialization/JsonSerializer.h"
 
 template <class T> void FSIOJLatentAction<T>::Cancel()
 {
@@ -268,7 +270,7 @@ void USIOJRequestJSON::ProcessRequest()
 		// Loop through all the values and prepare additional url part
 		for (auto RequestIt = RequestJsonObj->GetRootObject()->Values.CreateIterator(); RequestIt; ++RequestIt)
 		{
-			FString Key = *RequestIt.Key();
+			FString Key(*RequestIt.Key());
 			FString Value = RequestIt.Value().Get()->AsString();
 
 			if (!Key.IsEmpty() && !Value.IsEmpty())
@@ -297,7 +299,7 @@ void USIOJRequestJSON::ProcessRequest()
 		// Loop through all the values and prepare additional url part
 		for (auto RequestIt = RequestJsonObj->GetRootObject()->Values.CreateIterator(); RequestIt; ++RequestIt)
 		{
-			FString Key = *RequestIt.Key();
+			FString Key(*RequestIt.Key());
 			FString Value = RequestIt.Value().Get()->AsString();
 
 			if (!Key.IsEmpty() && !Value.IsEmpty())
@@ -389,6 +391,15 @@ void USIOJRequestJSON::OnProcessRequestComplete(FHttpRequestPtr Request, FHttpRe
 		// Broadcast the result event
 		OnRequestFail.Broadcast(this);
 		OnStaticRequestFail.Broadcast(this);
+
+		// Finish the latent action here too, or ApplyURL never returns for a failed request
+		if (ContinueAction)
+		{
+			FSIOJLatentAction<USIOJsonObject*> *K = ContinueAction;
+			ContinueAction = nullptr;
+
+			K->Call(ResponseJsonObj);
+		}
 
 		return;
 	}
